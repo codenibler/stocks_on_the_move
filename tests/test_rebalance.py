@@ -1,5 +1,7 @@
+import csv
 import os
 import sys
+import tempfile
 import unittest
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -8,6 +10,7 @@ if PROJECT_ROOT not in sys.path:
 
 from config.classes import AnalyzedStock
 from execution import portfolio
+from reports.portfolio_state import save_portfolio_state_csv
 
 
 def _stock(
@@ -84,6 +87,68 @@ class RebalanceOrdersTest(unittest.TestCase):
         self.assertEqual(len(new_buy_orders), 1)
         self.assertAlmostEqual(new_buy_orders[0].quantity, 10.0, places=3)
         self.assertAlmostEqual(remaining_cash, 0.0, places=2)
+
+
+class PortfolioStateCsvTest(unittest.TestCase):
+    def test_save_portfolio_state_csv_includes_strategy_holdings_and_totals(self) -> None:
+        positions = [
+            {
+                "instrument": {"ticker": "AAA_US_EQ", "shortName": "AAA"},
+                "quantityAvailableForTrading": 10,
+                "currentPrice": 12.0,
+                "quantityInPies": 0,
+            },
+            {
+                "instrument": {"ticker": "BBB_US_EQ", "shortName": "BBB"},
+                "quantityAvailableForTrading": 0,
+                "quantityInPies": 5,
+                "currentPrice": 30.0,
+            },
+            {
+                "instrument": {"ticker": "CCC_US_EQ", "name": "CCC Inc"},
+                "quantityAvailableForTrading": 5,
+                "currentPrice": None,
+                "walletImpact": {"currentValue": 55.0},
+            },
+            {
+                "instrument": {"ticker": ""},
+                "quantityAvailableForTrading": 2,
+                "currentPrice": 7.0,
+            },
+        ]
+        account_summary = {
+            "cash": {
+                "availableToTrade": 80.0,
+                "inPies": 999.0,
+                "reservedForOrders": 45.0,
+            }
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_path = save_portfolio_state_csv(
+                log_dir=tmpdir,
+                positions=positions,
+                account_summary=account_summary,
+            )
+
+            self.assertTrue(os.path.isfile(output_path))
+            with open(output_path, newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["row_type"], "HOLDING")
+        self.assertEqual(rows[0]["ticker"], "AAA_US_EQ")
+        self.assertEqual(rows[0]["position_value"], "120.00")
+
+        self.assertEqual(rows[1]["row_type"], "HOLDING")
+        self.assertEqual(rows[1]["ticker"], "CCC_US_EQ")
+        self.assertEqual(rows[1]["current_share_price"], "11.000000")
+        self.assertEqual(rows[1]["position_value"], "55.00")
+
+        self.assertEqual(rows[2]["row_type"], "TOTAL")
+        self.assertEqual(rows[2]["holdings_total"], "175.00")
+        self.assertEqual(rows[2]["available_to_trade_cash"], "80.00")
+        self.assertEqual(rows[2]["total_portfolio_value"], "255.00")
 
 
 if __name__ == "__main__":

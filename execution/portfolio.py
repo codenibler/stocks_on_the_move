@@ -49,8 +49,8 @@ def build_sell_orders(
             continue
         if ticker in keep:
             continue
-        orders.append(OrderRequest(ticker=ticker, quantity=-qty))
         reason = drop_reasons.get(ticker, "ranked_position > top_n")
+        orders.append(OrderRequest(ticker=ticker, quantity=-qty, reason=reason))
         logger.debug("Sell reason lookup for %s -> %s", ticker, reason)
         logger.info("Scheduled sell for %s quantity=%s reason=%s", ticker, qty, reason)
     logger.info("Total sell orders scheduled: %s", len(orders))
@@ -171,7 +171,7 @@ def build_rebalance_orders(
             f"{change_pct * 100:.2f}%" if change_pct is not None else "n/a",
             rebalance_threshold * 100.0,
         )
-        sell_orders.append(OrderRequest(ticker=stock.ticker, quantity=-sell_qty))
+        sell_orders.append(OrderRequest(ticker=stock.ticker, quantity=-sell_qty, reason="rebalance_sell"))
 
     for plan in plans:
         if not plan["should_adjust"]:
@@ -203,7 +203,7 @@ def build_rebalance_orders(
         if delta_qty <= 0:
             break
         delta_qty = round(delta_qty, 3)
-        rebalance_buy_orders.append(OrderRequest(ticker=stock.ticker, quantity=delta_qty))
+        rebalance_buy_orders.append(OrderRequest(ticker=stock.ticker, quantity=delta_qty, reason="rebalance_buy"))
         remaining_cash -= required_cash
         gap_text = "n/a"
         if stock.max_gap_percent is not None:
@@ -250,7 +250,7 @@ def build_rebalance_orders(
         if delta_qty <= 0:
             break
         delta_qty = round(delta_qty, 3)
-        new_buy_orders.append(OrderRequest(ticker=stock.ticker, quantity=delta_qty))
+        new_buy_orders.append(OrderRequest(ticker=stock.ticker, quantity=delta_qty, reason="new_buy"))
         remaining_cash -= required_cash
         gap_text = "n/a"
         if stock.max_gap_percent is not None:

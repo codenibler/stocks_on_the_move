@@ -22,3 +22,4 @@ class AnalyzedStock:
 class OrderRequest:
     ticker: str
     quantity: float
+    reason: str = ""

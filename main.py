@@ -23,7 +23,7 @@ from data_fetching import market_data
 from execution import portfolio
 from execution.telegram_client import TelegramClient, send_rebalance_report, TelegramError
 from execution.trading212_client import Trading212Client, Trading212Error
-from reports import generate_rebalance_report
+from reports import generate_rebalance_report, save_portfolio_state_csv
 from stock_universe import constituents
 from tqdm import tqdm
 
@@ -96,8 +96,10 @@ def plan_orders(orders, *, stage: str) -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
     for order in orders:
         side = "BUY" if order.quantity > 0 else "SELL"
+        reason = getattr(order, "reason", "") or stage
         entry = {
             "stage": stage,
+            "reason": reason,
             "side": side,
             "ticker": order.ticker,
             "quantity": order.quantity,
@@ -106,8 +108,9 @@ def plan_orders(orders, *, stage: str) -> List[Dict[str, Any]]:
             "error": None,
         }
         logger.info(
-            "Planned order (not submitted): stage=%s side=%s ticker=%s qty=%s",
+            "Planned order (not submitted): stage=%s reason=%s side=%s ticker=%s qty=%s",
             stage,
+            reason,
             side,
             order.ticker,
             order.quantity,
@@ -225,9 +228,9 @@ def _format_telegram_message(
     regime_price = regime_summary.get("price")
     regime_sma = regime_summary.get("sma")
     regime_window = regime_summary.get("sma_window")
-    regime_ticker = regime_summary.get("ticker", "^GSPC")
+    regime_ticker = html.escape(str(regime_summary.get("ticker", "^GSPC")))
     regime_risk_on = bool(regime_summary.get("risk_on"))
-    comparator = ">=" if regime_risk_on else "<"
+    comparator = "&gt;=" if regime_risk_on else "&lt;"
     emoji = "🟢" if regime_risk_on else "🔴"
     if isinstance(regime_price, (int, float)) and isinstance(regime_sma, (int, float)):
         regime_text = (
@@ -481,8 +484,37 @@ def _format_qty(qty: float) -> str:
     return text if text else "0"
 
 
+def _humanize_order_reason(reason: object, *, stage: object = None) -> str:
+    raw_reason = str(reason or "").strip()
+    raw_stage = str(stage or "").strip()
+    key = raw_reason or raw_stage
+    if not key:
+        return "n/a"
+
+    labels = {
+        "rebalance_buy": "rebalance buy",
+        "rebalance_sell": "rebalance sell",
+        "new_buy": "new buy",
+        "initial_sell": "sell dropout",
+        "ranked_position > top_n": "ranking > top_n",
+        "below_sma": "price < SMA100",
+        "gap_exceeded": "gap >= 15% in 90d",
+        "share_class_excluded": "share class excluded",
+        "no_data": "missing market data",
+        "no_momentum_data": "missing momentum window",
+        "nan_close": "NaN close data",
+        "momentum_failed": "momentum regression failed",
+        "atr_missing": "ATR20 unavailable",
+        "missing_close": "missing close data",
+        "sma_missing": "SMA100 unavailable",
+        "missing_ticker": "missing ticker",
+        "missing_base_symbol": "missing base symbol",
+    }
+    return labels.get(key, key.replace("_", " "))
+
+
 def _format_order_table(order_results: Sequence[Dict[str, Any]], name_map: Dict[str, str]) -> str:
-    rows: list[tuple[str, str, str, str]] = []
+    rows: list[tuple[str, str, str, str, str]] = []
     for order in order_results:
         ticker = order.get("ticker")
         qty_raw = order.get("quantity")
@@ -495,25 +527,31 @@ def _format_order_table(order_results: Sequence[Dict[str, Any]], name_map: Dict[
         orb = "🟢" if qty > 0 else "🔴"
         name = name_map.get(str(ticker), "")
         qty_text = _format_qty(qty)
-        rows.append((orb, str(ticker), str(name), qty_text))
+        reason_text = _humanize_order_reason(order.get("reason"), stage=order.get("stage"))
+        rows.append((orb, str(ticker), str(name), qty_text, reason_text))
 
     header_ticker = "Ticker"
     header_company = "Company"
     header_qty = "QTY"
+    header_reason = "Reason"
     ticker_width = max(len(header_ticker), *(len(row[1]) for row in rows)) if rows else len(header_ticker)
     company_width = max(len(header_company), *(len(row[2]) for row in rows)) if rows else len(header_company)
     qty_width = max(len(header_qty), *(len(row[3]) for row in rows)) if rows else len(header_qty)
+    reason_width = max(len(header_reason), *(len(row[4]) for row in rows)) if rows else len(header_reason)
 
-    header = f"{header_ticker:<{ticker_width}}  {header_company:<{company_width}}  {header_qty:>{qty_width}}"
+    header = (
+        f"{header_ticker:<{ticker_width}}  {header_company:<{company_width}}  "
+        f"{header_qty:>{qty_width}}  {header_reason:<{reason_width}}"
+    )
     separator = "-" * len(header)
     lines = [header, separator]
     if not rows:
         lines.append("No planned orders.")
         return "\n".join(lines)
 
-    for orb, ticker, company, qty in rows:
+    for orb, ticker, company, qty, reason in rows:
         lines.append(
-            f"{orb} {ticker:<{ticker_width}}  {company:<{company_width}}  {qty:>{qty_width}}"
+            f"{orb} {ticker:<{ticker_width}}  {company:<{company_width}}  {qty:>{qty_width}}  {reason:<{reason_width}}"
         )
     return "\n".join(lines)
 
@@ -571,8 +609,9 @@ def _format_pending_positions_blocks(
             continue
         side_icon = "🟢" if qty > 0 else "🔴"
         stage = str(order.get("stage") or "")
+        reason = _humanize_order_reason(order.get("reason"), stage=stage)
         name = name_map.get(str(ticker), "")
-        planned_rows.append(f"{side_icon} {ticker}, {name}, {_format_qty(qty)}, stage={stage}")
+        planned_rows.append(f"{side_icon} {ticker}, {name}, {_format_qty(qty)}, reason={reason}")
     if not planned_rows:
         lines.append("None.")
     else:
@@ -741,6 +780,11 @@ def main() -> None:
     _sleep_for_summary_rate_limit()
     summary = data_client.get_account_summary()
     _log_account_summary(summary)
+    save_portfolio_state_csv(
+        log_dir=log_dir,
+        positions=positions,
+        account_summary=summary if isinstance(summary, dict) else None,
+    )
     cash = None
     if isinstance(summary, dict):
         cash = summary.get("cash", {}).get("availableToTrade")
