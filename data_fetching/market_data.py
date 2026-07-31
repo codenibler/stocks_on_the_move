@@ -153,12 +153,6 @@ def get_eur_usd_rate(
     return _EURUSD_RATE
 
 
-def _ensure_eur_usd_rate_fetched() -> None:
-    if _EURUSD_RATE_FETCHED:
-        return
-    get_eur_usd_rate()
-
-
 def _yfinance_threads_enabled() -> bool:
     return _get_env_bool("YFINANCE_THREADS", default=False)
 
@@ -213,7 +207,6 @@ def fetch_history_with_retries(
     retries: int,
     retry_sleep_seconds: float,
 ) -> Optional[pd.DataFrame]:
-    _ensure_eur_usd_rate_fetched()
     for attempt in range(1, retries + 1):
         try:
             logger.debug(
@@ -300,7 +293,6 @@ def fetch_history_batch(
     retry_sleep_seconds: float,
     batch_size: int,
 ) -> Dict[str, Tuple[str, pd.DataFrame]]:
-    _ensure_eur_usd_rate_fetched()
     results: Dict[str, Tuple[str, pd.DataFrame]] = {}
     sorted_tickers = sorted(tickers)
     chunks = list(_chunked(sorted_tickers, batch_size))

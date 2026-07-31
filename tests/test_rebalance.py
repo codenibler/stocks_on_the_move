@@ -36,6 +36,20 @@ def _stock(
 
 
 class RebalanceOrdersTest(unittest.TestCase):
+    def test_account_currency_to_usd_factor(self) -> None:
+        self.assertAlmostEqual(
+            portfolio.account_currency_to_usd_factor("EUR", eur_usd_rate=1.15),
+            1.15,
+        )
+        self.assertAlmostEqual(
+            portfolio.account_currency_to_usd_factor("USD", eur_usd_rate=None),
+            1.0,
+        )
+        with self.assertRaises(ValueError):
+            portfolio.account_currency_to_usd_factor("EUR", eur_usd_rate=None)
+        with self.assertRaises(ValueError):
+            portfolio.account_currency_to_usd_factor("GBP", eur_usd_rate=1.15)
+
     def test_planned_sell_proceeds_use_account_currency_value(self) -> None:
         positions = [
             {
@@ -62,6 +76,39 @@ class RebalanceOrdersTest(unittest.TestCase):
         )
 
         self.assertAlmostEqual(proceeds, 130.0, places=2)
+
+    def test_planned_sell_proceeds_reject_non_account_currency_value(self) -> None:
+        positions = [
+            {
+                "instrument": {"ticker": "AAA_US_EQ"},
+                "quantityAvailableForTrading": 10.0,
+                "currentPrice": 12.0,
+                "walletImpact": {"currentValue": 100.0, "currency": "USD"},
+            }
+        ]
+
+        with self.assertRaises(ValueError):
+            portfolio.calculate_sell_order_proceeds(
+                positions,
+                sell_orders=[OrderRequest(ticker="AAA_US_EQ", quantity=-10.0)],
+                account_currency="EUR",
+            )
+
+    def test_planned_sell_proceeds_require_account_currency_value(self) -> None:
+        positions = [
+            {
+                "instrument": {"ticker": "AAA_US_EQ"},
+                "quantityAvailableForTrading": 10.0,
+                "currentPrice": 12.0,
+            }
+        ]
+
+        with self.assertRaises(ValueError):
+            portfolio.calculate_sell_order_proceeds(
+                positions,
+                sell_orders=[OrderRequest(ticker="AAA_US_EQ", quantity=-10.0)],
+                account_currency="EUR",
+            )
 
     def test_rebalance_buy_and_sell(self) -> None:
         ranked = [

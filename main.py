@@ -791,16 +791,49 @@ def main() -> None:
     if cash is None:
         raise RuntimeError("Account summary missing cash.availableToTrade")
 
-    planned_dropout_proceeds = portfolio.calculate_sell_order_proceeds(
-        positions,
-        sell_orders=sell_orders,
-    )
-    purchase_budget = float(cash) + planned_dropout_proceeds
+    account_currency = ""
+    if isinstance(summary, dict):
+        account_currency = str(summary.get("currency") or "").strip().upper()
+    eur_usd_rate = None
+    if account_currency == "EUR":
+        eur_usd_rate = market_data.get_eur_usd_rate(
+            retries=strategy_config.retries,
+            retry_sleep_seconds=strategy_config.retry_sleep_seconds,
+        )
+    try:
+        account_to_usd_factor = portfolio.account_currency_to_usd_factor(
+            account_currency,
+            eur_usd_rate=eur_usd_rate,
+        )
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     logger.info(
-        "Purchase budget including planned dropout sales: %.2f (available cash %.2f + planned proceeds %.2f)",
-        purchase_budget,
+        "Account currency conversion for rebalance calculations: %s -> USD factor=%.6f",
+        account_currency,
+        account_to_usd_factor,
+    )
+
+    try:
+        planned_dropout_proceeds = portfolio.calculate_sell_order_proceeds(
+            positions,
+            sell_orders=sell_orders,
+            account_currency=account_currency,
+        )
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    cash_usd = float(cash) * account_to_usd_factor
+    planned_dropout_proceeds_usd = planned_dropout_proceeds * account_to_usd_factor
+    purchase_budget_usd = cash_usd + planned_dropout_proceeds_usd
+    logger.info(
+        "Purchase budget in USD including planned dropout sales: %.2f "
+        "(available cash %.2f %s = %.2f USD + planned proceeds %.2f %s = %.2f USD)",
+        purchase_budget_usd,
         float(cash),
+        account_currency,
+        cash_usd,
         planned_dropout_proceeds,
+        account_currency,
+        planned_dropout_proceeds_usd,
     )
 
     investments_value = None
@@ -809,37 +842,44 @@ def main() -> None:
 
     holdings_value = portfolio.calculate_holdings_value(positions, keep_tickers=top_tickers)
     if investments_value is None:
-        total_equity = float(cash) + holdings_value
+        total_equity_usd = cash_usd + holdings_value
         logger.warning(
-            "Account summary missing investments.currentValue; using holdings value fallback for total equity."
+            "Account summary missing investments.currentValue; using USD holdings value fallback for total equity."
         )
     else:
-        total_equity = float(cash) + float(investments_value)
+        total_equity_account_currency = float(cash) + float(investments_value)
+        total_equity_usd = total_equity_account_currency * account_to_usd_factor
     logger.info(
-        "Cash available=%.2f investments value=%s holdings value=%.2f total equity=%.2f",
+        "Cash available=%.2f %s investments value=%s %s holdings value=%.2f USD total equity=%.2f USD",
         cash,
+        account_currency,
         f"{float(investments_value):.2f}" if investments_value is not None else "n/a",
+        account_currency,
         holdings_value,
-        total_equity,
+        total_equity_usd,
     )
 
     pie_instrument_value = _fetch_pie_instrument_value_total(data_client)
     if pie_instrument_value > 0:
-        adjusted_total_equity = total_equity - pie_instrument_value
-        if adjusted_total_equity < 0:
+        pie_instrument_value_usd = pie_instrument_value * account_to_usd_factor
+        adjusted_total_equity_usd = total_equity_usd - pie_instrument_value_usd
+        if adjusted_total_equity_usd < 0:
             logger.warning(
-                "Pie instrument value %.2f exceeds total equity %.2f; capping at 0.00",
-                pie_instrument_value,
-                total_equity,
+                "Pie instrument value %.2f USD exceeds total equity %.2f USD; capping at 0.00",
+                pie_instrument_value_usd,
+                total_equity_usd,
             )
-            adjusted_total_equity = 0.0
+            adjusted_total_equity_usd = 0.0
         logger.info(
-            "Adjusted total equity after subtracting pie instruments: %.2f (raw %.2f - pies %.2f)",
-            adjusted_total_equity,
-            total_equity,
+            "Adjusted total equity after subtracting pie instruments: %.2f USD "
+            "(raw %.2f USD - pies %.2f %s / %.2f USD)",
+            adjusted_total_equity_usd,
+            total_equity_usd,
             pie_instrument_value,
+            account_currency,
+            pie_instrument_value_usd,
         )
-        total_equity = adjusted_total_equity
+        total_equity_usd = adjusted_total_equity_usd
     else:
         logger.info("No pie instrument value deducted from total equity.")
 
@@ -847,8 +887,8 @@ def main() -> None:
     new_buy_orders, rebalance_buy_orders, rebalance_sell_orders, remaining_cash = portfolio.build_rebalance_orders(
         ranked,
         positions_by_ticker=positions_map,
-        cash=purchase_budget,
-        total_equity=total_equity,
+        cash=purchase_budget_usd,
+        total_equity=total_equity_usd,
         risk_fraction=strategy_config.risk_fraction,
         top_n=strategy_config.top_n,
         gap_lookback_days=strategy_config.gap_lookback_days,
@@ -1053,7 +1093,7 @@ def main() -> None:
         pre_pdf_blocks=[{"type": "text", "text": block} for block in pending_blocks],
     )
 
-    logger.info("Run complete. Remaining cash estimate: %.2f", remaining_cash)
+    logger.info("Run complete. Remaining cash estimate: %.2f USD", remaining_cash)
 
 
 if __name__ == "__main__":

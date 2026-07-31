@@ -8,6 +8,21 @@ from config.classes import AnalyzedStock, OrderRequest
 logger = logging.getLogger(__name__)
 
 
+def account_currency_to_usd_factor(
+    account_currency: str,
+    *,
+    eur_usd_rate: float | None,
+) -> float:
+    currency = account_currency.strip().upper()
+    if currency == "USD":
+        return 1.0
+    if currency == "EUR":
+        if eur_usd_rate is None or eur_usd_rate <= 0:
+            raise ValueError("A positive EUR/USD rate is required for a EUR account")
+        return float(eur_usd_rate)
+    raise ValueError(f"Unsupported primary account currency for USD conversion: {currency or 'missing'}")
+
+
 # Set current holding to 0 if not in top 100 momentum ranking /
 # price < SMA100 / gap >= 15% in last 90 days
 def extract_position_map(
@@ -81,6 +96,7 @@ def calculate_sell_order_proceeds(
     positions: Iterable[dict],
     *,
     sell_orders: Iterable[OrderRequest],
+    account_currency: str | None = None,
 ) -> float:
     positions_by_ticker: Dict[str, dict] = {}
     for position in positions:
@@ -104,20 +120,24 @@ def calculate_sell_order_proceeds(
             continue
 
         wallet_impact = position.get("walletImpact") or {}
+        wallet_currency = str(wallet_impact.get("currency") or "").strip().upper()
+        normalized_account_currency = str(account_currency or "").strip().upper()
+        if (
+            wallet_currency
+            and normalized_account_currency
+            and wallet_currency != normalized_account_currency
+        ):
+            raise ValueError(
+                f"Planned sell value for {order.ticker} is in {wallet_currency}, "
+                f"not the account currency {normalized_account_currency}"
+            )
         wallet_current_value = wallet_impact.get("currentValue")
-        if wallet_current_value is not None:
-            proceeds = float(wallet_current_value) * (sell_qty / available_qty)
-            source = "walletImpact.currentValue"
-        else:
-            current_price = position.get("currentPrice")
-            if current_price is None:
-                logger.warning(
-                    "Unable to estimate planned sell proceeds for %s: no account value or current price",
-                    order.ticker,
-                )
-                continue
-            proceeds = sell_qty * float(current_price)
-            source = "currentPrice fallback"
+        if wallet_current_value is None:
+            raise ValueError(
+                f"Unable to estimate planned sell proceeds for {order.ticker}: "
+                "walletImpact.currentValue is missing"
+            )
+        proceeds = float(wallet_current_value) * (sell_qty / available_qty)
 
         total_proceeds += proceeds
         logger.info(
@@ -125,7 +145,7 @@ def calculate_sell_order_proceeds(
             order.ticker,
             sell_qty,
             proceeds,
-            source,
+            "walletImpact.currentValue",
         )
 
     logger.info("Total estimated planned dropout sell proceeds: %.2f", total_proceeds)
