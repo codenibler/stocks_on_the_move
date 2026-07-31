@@ -791,6 +791,18 @@ def main() -> None:
     if cash is None:
         raise RuntimeError("Account summary missing cash.availableToTrade")
 
+    planned_dropout_proceeds = portfolio.calculate_sell_order_proceeds(
+        positions,
+        sell_orders=sell_orders,
+    )
+    purchase_budget = float(cash) + planned_dropout_proceeds
+    logger.info(
+        "Purchase budget including planned dropout sales: %.2f (available cash %.2f + planned proceeds %.2f)",
+        purchase_budget,
+        float(cash),
+        planned_dropout_proceeds,
+    )
+
     investments_value = None
     if isinstance(summary, dict):
         investments_value = summary.get("investments", {}).get("currentValue")
@@ -835,7 +847,7 @@ def main() -> None:
     new_buy_orders, rebalance_buy_orders, rebalance_sell_orders, remaining_cash = portfolio.build_rebalance_orders(
         ranked,
         positions_by_ticker=positions_map,
-        cash=float(cash),
+        cash=purchase_budget,
         total_equity=total_equity,
         risk_fraction=strategy_config.risk_fraction,
         top_n=strategy_config.top_n,

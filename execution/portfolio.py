@@ -77,6 +77,61 @@ def calculate_holdings_value(
     return total_value
 
 
+def calculate_sell_order_proceeds(
+    positions: Iterable[dict],
+    *,
+    sell_orders: Iterable[OrderRequest],
+) -> float:
+    positions_by_ticker: Dict[str, dict] = {}
+    for position in positions:
+        instrument = position.get("instrument", {})
+        ticker = instrument.get("ticker")
+        if ticker:
+            positions_by_ticker[ticker] = position
+
+    total_proceeds = 0.0
+    for order in sell_orders:
+        if order.quantity >= 0:
+            continue
+        position = positions_by_ticker.get(order.ticker)
+        if position is None:
+            logger.warning("Unable to estimate planned sell proceeds for %s: position missing", order.ticker)
+            continue
+
+        available_qty = float(position.get("quantityAvailableForTrading") or 0.0)
+        sell_qty = min(abs(float(order.quantity)), available_qty)
+        if available_qty <= 0 or sell_qty <= 0:
+            continue
+
+        wallet_impact = position.get("walletImpact") or {}
+        wallet_current_value = wallet_impact.get("currentValue")
+        if wallet_current_value is not None:
+            proceeds = float(wallet_current_value) * (sell_qty / available_qty)
+            source = "walletImpact.currentValue"
+        else:
+            current_price = position.get("currentPrice")
+            if current_price is None:
+                logger.warning(
+                    "Unable to estimate planned sell proceeds for %s: no account value or current price",
+                    order.ticker,
+                )
+                continue
+            proceeds = sell_qty * float(current_price)
+            source = "currentPrice fallback"
+
+        total_proceeds += proceeds
+        logger.info(
+            "Estimated planned sell proceeds for %s | qty=%.3f | proceeds=%.2f | source=%s",
+            order.ticker,
+            sell_qty,
+            proceeds,
+            source,
+        )
+
+    logger.info("Total estimated planned dropout sell proceeds: %.2f", total_proceeds)
+    return total_proceeds
+
+
 def build_rebalance_orders(
     ranked: List[AnalyzedStock],
     *,

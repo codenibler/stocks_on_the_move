@@ -8,7 +8,7 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from config.classes import AnalyzedStock
+from config.classes import AnalyzedStock, OrderRequest
 from execution import portfolio
 from reports.portfolio_state import save_portfolio_state_csv
 
@@ -36,6 +36,33 @@ def _stock(
 
 
 class RebalanceOrdersTest(unittest.TestCase):
+    def test_planned_sell_proceeds_use_account_currency_value(self) -> None:
+        positions = [
+            {
+                "instrument": {"ticker": "AAA_US_EQ"},
+                "quantityAvailableForTrading": 10.0,
+                "currentPrice": 12.0,
+                "walletImpact": {"currentValue": 100.0},
+            },
+            {
+                "instrument": {"ticker": "BBB_US_EQ"},
+                "quantityAvailableForTrading": 5.0,
+                "currentPrice": 20.0,
+                "walletImpact": {"currentValue": 75.0},
+            },
+        ]
+        sell_orders = [
+            OrderRequest(ticker="AAA_US_EQ", quantity=-10.0),
+            OrderRequest(ticker="BBB_US_EQ", quantity=-2.0),
+        ]
+
+        proceeds = portfolio.calculate_sell_order_proceeds(
+            positions,
+            sell_orders=sell_orders,
+        )
+
+        self.assertAlmostEqual(proceeds, 130.0, places=2)
+
     def test_rebalance_buy_and_sell(self) -> None:
         ranked = [
             _stock("A_US_EQ", atr20=2.0, price=100.0, score=3.0),
