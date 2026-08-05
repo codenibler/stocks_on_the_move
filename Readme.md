@@ -77,9 +77,16 @@ We keep current positions and generate the holdings by index bar chart (now incl
 ### 15) Generate rebalance report PDF
 Finally, a PDF report is generated with all charts, order summaries, and the index price action section.
 
+### 16) Track performance against the S&P 500
+Each run adds its `portfolio_state.csv` snapshot to two capital-matched index comparisons. The first benchmark invests entirely in the S&P 500. The second is split equally between the S&P 500, S&P 400, and S&P 600 without periodic rebalancing. Both start with the same equity as the first available strategy snapshot. Later deposits and withdrawals are applied to every benchmark; the three-index benchmark divides each cash flow equally among its three sleeves. Fees are not treated as deposits or withdrawals and therefore remain part of strategy performance.
+
+Performance tracking reads cash events from Trading 212's `equity/history/transactions` endpoint. The API key must have read access to transaction history; if it does not, the rebalance still runs but the comparison is skipped rather than producing a misleading chart.
+
 ## Outputs & artifacts
 All run outputs live under logs/{today}. The main things you’ll care about:
 - logs/{today}/rebalance_report.pdf
+- logs/{today}/equity_comparison.csv
+- logs/{today}/momentum_charts/holdings_charts/equity_vs_benchmarks.png
 - logs/{today}/momentum_charts/ (top 25/50/75/100, pies, drop counts, index charts)
 - logs/{today}/report_pages/ (PNG pages used for Telegram)
 - logs/{today}/symbols/ (matched, unmatched, and universe snapshots)

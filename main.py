@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import yfinance as yf
 
@@ -24,6 +24,7 @@ from execution import portfolio
 from execution.telegram_client import TelegramClient, send_rebalance_report, TelegramError
 from execution.trading212_client import Trading212Client, Trading212Error
 from reports import generate_rebalance_report, save_portfolio_state_csv
+from reports import performance
 from stock_universe import constituents
 from tqdm import tqdm
 
@@ -56,6 +57,89 @@ RANKING_CHART_FILENAMES = (
     "top51to75momentum.png",
     "top76to100momentum.png",
 )
+
+
+def _build_performance_artifacts(
+    *,
+    data_client: Trading212Client,
+    log_root: str,
+    log_dir: str,
+    account_currency: str,
+    strategy_config: Any,
+) -> tuple[str | None, str | None]:
+    """Create capital-matched index benchmark history without affecting trading."""
+    snapshots = performance.load_portfolio_snapshots(log_root)
+    if not snapshots:
+        logger.warning("Performance tracking skipped: no portfolio snapshots found in %s", log_root)
+        return None, None
+
+    try:
+        transactions = data_client.get_cash_transactions(
+            time_from=performance.transaction_query_start(snapshots)
+        )
+    except Trading212Error as exc:
+        logger.warning(
+            "Performance tracking skipped because cash transactions could not be fetched: %s. "
+            "Ensure the Trading 212 API key has history/transactions read access.",
+            exc,
+        )
+        return None, None
+
+    cash_flows = performance.extract_external_cash_flows(
+        transactions,
+        account_currency=account_currency,
+    )
+    first_date = min(snapshot.snapshot_date for snapshot in snapshots)
+    last_date = max(snapshot.snapshot_date for snapshot in snapshots)
+    benchmark_tickers = {
+        "S&P 500": strategy_config.sp500_ticker,
+        "S&P 400": strategy_config.sp400_ticker,
+        "S&P 600": strategy_config.sp600_ticker,
+    }
+    benchmark_prices: dict[str, Any] = {}
+    for label, ticker in benchmark_tickers.items():
+        price_frame = market_data.fetch_history_range_with_retries(
+            ticker,
+            start=first_date - timedelta(days=7),
+            end=last_date,
+            interval=strategy_config.price_interval,
+            retries=strategy_config.retries,
+            retry_sleep_seconds=strategy_config.retry_sleep_seconds,
+        )
+        if price_frame is None or price_frame.empty:
+            logger.warning("Performance tracking skipped: %s price history is unavailable", label)
+            return None, None
+        price_series = market_data.select_price_series(price_frame)
+        if price_series is None or price_series.dropna().empty:
+            logger.warning("Performance tracking skipped: %s price history has no close series", label)
+            return None, None
+        benchmark_prices[label] = price_series
+
+    try:
+        points = performance.build_equity_comparison(
+            snapshots,
+            cash_flows,
+            benchmark_prices["S&P 500"],
+            sp400_prices=benchmark_prices["S&P 400"],
+            sp600_prices=benchmark_prices["S&P 600"],
+        )
+    except ValueError as exc:
+        logger.warning("Performance tracking skipped: %s", exc)
+        return None, None
+    if not points:
+        logger.warning("Performance tracking skipped: no comparable equity observations were built")
+        return None, None
+
+    csv_path = performance.write_equity_comparison_csv(
+        points,
+        output_path=os.path.join(log_dir, "equity_comparison.csv"),
+    )
+    chart_path = charts.plot_equity_comparison(
+        points,
+        output_dir=log_dir,
+        currency=account_currency,
+    )
+    return chart_path, csv_path
 
 
 def check_sp500_trend(strategy_config) -> tuple[bool, float | None, float | None]:
@@ -794,6 +878,20 @@ def main() -> None:
     account_currency = ""
     if isinstance(summary, dict):
         account_currency = str(summary.get("currency") or "").strip().upper()
+    try:
+        equity_comparison_path, _equity_comparison_csv_path = _build_performance_artifacts(
+            data_client=data_client,
+            log_root=runtime_config.log_root,
+            log_dir=log_dir,
+            account_currency=account_currency,
+            strategy_config=strategy_config,
+        )
+    except Exception:
+        # Benchmark reporting is deliberately non-blocking: an API permission,
+        # market-data, or rendering failure must never change the order plan.
+        logger.exception("Performance tracking failed; continuing the rebalance unchanged")
+        equity_comparison_path = None
+        _equity_comparison_csv_path = None
     eur_usd_rate = None
     if account_currency == "EUR":
         eur_usd_rate = market_data.get_eur_usd_rate(
@@ -955,6 +1053,7 @@ def main() -> None:
             pre_pie_path=os.path.join(log_dir, "momentum_charts", "holdings_charts", "pre_rebalance_pie_chart.png"),
             index_exposure_path=index_exposure_path,
             index_price_path=index_price_path,
+            equity_comparison_path=equity_comparison_path,
             drop_counts_chart_path=drop_counts_chart_path,
             page_images_dir=os.path.join(log_dir, "report_pages"),
         )
@@ -972,6 +1071,7 @@ def main() -> None:
             message_text,
             attachments=[
                 ("index_price_charts.png", _existing_path(index_price_path), "photo"),
+                ("equity_vs_benchmarks.png", _existing_path(equity_comparison_path), "photo"),
                 ("dropCountsBarChart.png", _existing_path(drop_counts_chart_path), "photo"),
                 ("momentum_scores.png", _existing_path(os.path.join(log_dir, "momentum_charts", "regression_metrics", "momentum_scores.png")), "photo"),
                 ("momentum_slopes.png", _existing_path(os.path.join(log_dir, "momentum_charts", "regression_metrics", "momentum_slopes.png")), "photo"),
@@ -1058,6 +1158,7 @@ def main() -> None:
         pre_pie_path=os.path.join(log_dir, "momentum_charts", "holdings_charts", "pre_rebalance_pie_chart.png"),
         index_exposure_path=index_exposure_path,
         index_price_path=index_price_path,
+        equity_comparison_path=equity_comparison_path,
         drop_counts_chart_path=drop_counts_chart_path,
         page_images_dir=os.path.join(log_dir, "report_pages"),
     )
@@ -1075,6 +1176,7 @@ def main() -> None:
         message_text,
         attachments=[
             ("index_price_charts.png", _existing_path(index_price_path), "photo"),
+            ("equity_vs_benchmarks.png", _existing_path(equity_comparison_path), "photo"),
             ("dropCountsBarChart.png", _existing_path(drop_counts_chart_path), "photo"),
             ("momentum_scores.png", _existing_path(os.path.join(log_dir, "momentum_charts", "regression_metrics", "momentum_scores.png")), "photo"),
             ("momentum_slopes.png", _existing_path(os.path.join(log_dir, "momentum_charts", "regression_metrics", "momentum_slopes.png")), "photo"),

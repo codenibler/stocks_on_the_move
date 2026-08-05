@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import requests
 
@@ -47,6 +47,33 @@ class Trading212Client:
 
     def get_pies(self) -> Any:
         return self._request("GET", "/api/v0/equity/pies")
+
+    def get_cash_transactions(self, *, time_from: str | None = None) -> List[dict]:
+        """Fetch all paginated account cash transactions from an optional time."""
+        path = "/api/v0/equity/history/transactions"
+        params: Optional[Dict[str, Any]] = {"limit": 50}
+        if time_from:
+            params["time"] = time_from
+
+        transactions: List[dict] = []
+        visited_paths: set[str] = set()
+        while path:
+            if path in visited_paths:
+                raise Trading212Error(f"Repeated pagination path returned for transactions: {path}")
+            visited_paths.add(path)
+            response = self._request("GET", path, params=params)
+            params = None
+            if not isinstance(response, dict):
+                raise Trading212Error("Transactions response was not an object")
+            items = response.get("items")
+            if not isinstance(items, list):
+                raise Trading212Error("Transactions response did not contain an items list")
+            transactions.extend(item for item in items if isinstance(item, dict))
+            next_page_path = response.get("nextPagePath")
+            path = str(next_page_path).strip() if next_page_path else ""
+
+        logger.info("Retrieved %s account cash transactions", len(transactions))
+        return transactions
 
     def place_market_order(
         self,

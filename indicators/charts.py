@@ -4,7 +4,7 @@ import colorsys
 import csv
 import logging
 import os
-from typing import Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
 import matplotlib
 
@@ -648,6 +648,143 @@ def plot_index_price_charts(
     _save_figure(fig, output_path)
     plt.close(fig)
     logger.info("Saved index price charts: %s", output_path)
+    return output_path
+
+
+def plot_equity_comparison(
+    points: Sequence[Any],
+    *,
+    output_dir: str,
+    currency: str,
+    filename: str = "equity_vs_benchmarks.png",
+) -> Optional[str]:
+    """Plot actual strategy equity against capital-matched index benchmarks."""
+    _apply_dark_style()
+    _configure_chart_font()
+    if not points:
+        logger.info("No equity comparison observations available for charting")
+        return None
+
+    dates = [point.snapshot_date for point in points]
+    strategy_values = [float(point.strategy_equity) for point in points]
+    benchmark_values = [float(point.benchmark_equity) for point in points]
+    three_index_values = [point.three_index_benchmark_equity for point in points]
+    has_three_index_benchmark = all(value is not None for value in three_index_values)
+    blended_values = (
+        [float(value) for value in three_index_values if value is not None]
+        if has_three_index_benchmark
+        else []
+    )
+    cash_flows = [float(point.external_cash_flow) for point in points]
+
+    fig, ax = plt.subplots(figsize=(12, 6.8))
+    ax.plot(
+        dates,
+        strategy_values,
+        color="#22c55e",
+        linewidth=2.5,
+        marker="o",
+        markersize=4.5,
+        label="Strategy equity",
+        zorder=3,
+    )
+    ax.plot(
+        dates,
+        benchmark_values,
+        color="#60a5fa",
+        linewidth=2.5,
+        marker="o",
+        markersize=4.5,
+        label="S&P 500 equity (same cash flows)",
+        zorder=3,
+    )
+    if has_three_index_benchmark:
+        ax.plot(
+            dates,
+            blended_values,
+            color="#f59e0b",
+            linewidth=2.5,
+            marker="o",
+            markersize=4.5,
+            label="Equal thirds: S&P 500 / 400 / 600",
+            zorder=3,
+        )
+
+    for point_index, (event_date, amount) in enumerate(zip(dates, cash_flows)):
+        if abs(amount) < 0.005:
+            continue
+        color = "#a78bfa" if amount > 0 else "#f59e0b"
+        label = "Deposit" if amount > 0 else "Withdrawal"
+        event_values = [strategy_values[point_index], benchmark_values[point_index]]
+        if has_three_index_benchmark:
+            event_values.append(blended_values[point_index])
+        ax.axvline(event_date, color=color, alpha=0.35, linewidth=1.2, linestyle="--")
+        ax.annotate(
+            f"{label} {amount:+,.0f}",
+            xy=(event_date, max(event_values)),
+            xytext=(0, 9),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=8,
+            color=color,
+        )
+
+    currency_label = currency.strip().upper() or "account currency"
+    latest_strategy = strategy_values[-1]
+    latest_benchmark = benchmark_values[-1]
+    difference = latest_strategy - latest_benchmark
+    relative_difference = (difference / latest_benchmark * 100.0) if latest_benchmark else 0.0
+    summary_lines = [
+        f"Latest: strategy {latest_strategy:,.2f} {currency_label}",
+        f"S&P 500 {latest_benchmark:,.2f} | strategy difference "
+        f"{difference:+,.2f} ({relative_difference:+.2f}%)"
+    ]
+    if has_three_index_benchmark:
+        latest_blended = blended_values[-1]
+        blended_difference = latest_strategy - latest_blended
+        blended_relative_difference = (
+            blended_difference / latest_blended * 100.0 if latest_blended else 0.0
+        )
+        summary_lines.append(
+            f"Equal thirds {latest_blended:,.2f} | strategy difference "
+            f"{blended_difference:+,.2f} ({blended_relative_difference:+.2f}%)"
+        )
+    summary = "\n".join(summary_lines)
+    ax.text(
+        0.015,
+        0.97,
+        summary,
+        transform=ax.transAxes,
+        va="top",
+        ha="left",
+        fontsize=9,
+        bbox={"boxstyle": "round,pad=0.5", "facecolor": "#151923", "edgecolor": "#2a2f3a", "alpha": 0.9},
+    )
+    ax.set_title("Strategy Equity vs Index Benchmarks")
+    ax.set_ylabel(f"Equity ({currency_label})")
+    ax.set_xlabel("Portfolio snapshot date")
+    ax.grid(axis="both", linestyle="--", alpha=0.25, color="#2a2f3a")
+    ax.legend(loc="lower right", frameon=False)
+    ax.margins(y=0.12)
+    ax.tick_params(axis="x", rotation=35)
+    fig.text(
+        0.5,
+        0.015,
+        "Benchmarks start with the same equity and receive the same cash flows; the three-index benchmark splits each flow equally.",
+        ha="center",
+        va="bottom",
+        fontsize=8.5,
+        color="#9ca3af",
+    )
+    fig.tight_layout(rect=[0.02, 0.045, 0.98, 0.98])
+
+    charts_dir = os.path.join(output_dir, "momentum_charts", "holdings_charts")
+    os.makedirs(charts_dir, exist_ok=True)
+    output_path = os.path.join(charts_dir, filename)
+    _save_figure(fig, output_path)
+    plt.close(fig)
+    logger.info("Saved strategy/index benchmark equity chart: %s", output_path)
     return output_path
 
 

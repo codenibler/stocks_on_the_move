@@ -4,6 +4,7 @@ import logging
 import os
 import random
 import time
+from datetime import date, timedelta
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
@@ -238,6 +239,50 @@ def fetch_history_with_retries(
         except Exception as exc:
             logger.warning("Error fetching %s on attempt %s: %s", ticker, attempt, exc)
         time.sleep(retry_sleep_seconds)
+    return None
+
+
+def fetch_history_range_with_retries(
+    ticker: str,
+    *,
+    start: date,
+    end: date,
+    interval: str,
+    retries: int,
+    retry_sleep_seconds: float,
+) -> Optional[pd.DataFrame]:
+    """Fetch an explicit date range, including enough room for the end date."""
+    download_end = end + timedelta(days=1)
+    for attempt in range(1, retries + 1):
+        try:
+            logger.info(
+                "Fetching ranged yfinance data: ticker=%s start=%s end=%s interval=%s attempt=%s",
+                ticker,
+                start,
+                download_end,
+                interval,
+                attempt,
+            )
+            _prepare_yfinance_session()
+            df = yf.download(
+                ticker,
+                start=start.isoformat(),
+                end=download_end.isoformat(),
+                interval=interval,
+                progress=False,
+                auto_adjust=False,
+                threads=_yfinance_threads_enabled(),
+            )
+            if df is None or df.empty:
+                logger.warning("Empty ranged yfinance data for %s on attempt %s", ticker, attempt)
+            else:
+                df = df.dropna(how="all")
+                if not df.empty:
+                    return df
+        except Exception as exc:
+            logger.warning("Error fetching ranged history for %s on attempt %s: %s", ticker, attempt, exc)
+        if attempt < retries:
+            time.sleep(retry_sleep_seconds)
     return None
 
 

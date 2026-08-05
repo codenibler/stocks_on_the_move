@@ -166,6 +166,7 @@ def generate_rebalance_report(
     pre_pie_path: Optional[str],
     index_exposure_path: Optional[str],
     index_price_path: Optional[str],
+    equity_comparison_path: Optional[str] = None,
     drop_counts_chart_path: Optional[str],
     page_images_dir: Optional[str] = None,
 ) -> str:
@@ -385,6 +386,29 @@ def generate_rebalance_report(
                 page_images_dir=page_images_dir,
                 page_paths=page_paths,
             )
+
+        fig = _new_page("Strategy Performance vs Index Benchmarks")
+        img = _load_image(equity_comparison_path)
+        ax = fig.add_axes((0.07, 0.17, 0.86, 0.7))
+        ax.set_facecolor(BACKGROUND)
+        ax.set_axis_off()
+        if img is not None:
+            ax.imshow(img)
+        else:
+            fig.text(
+                0.06,
+                0.5,
+                "Index benchmark comparison is not available. Check transaction-history access and market data.",
+                color=MUTED,
+                fontsize=11,
+            )
+        page_index = _finalize_page(
+            fig,
+            pdf,
+            page_index=page_index,
+            page_images_dir=page_images_dir,
+            page_paths=page_paths,
+        )
 
         fig = _new_page("Index Exposure")
         img = _load_image(index_exposure_path)
