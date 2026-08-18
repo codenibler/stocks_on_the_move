@@ -163,6 +163,141 @@ class RebalanceOrdersTest(unittest.TestCase):
         self.assertAlmostEqual(remaining_cash, 0.0, places=2)
 
 
+    def test_sp600_cap_completes_crossing_position_then_stops_allocating(self) -> None:
+        # Each S&P 600 name below is value-capped to 10% of equity ($1000), so the
+        # 35% cap ($3500) is crossed by the fourth one, which must still be filled whole.
+        ranked = [
+            _stock("S1_US_EQ", atr20=1.0, price=100.0, score=6.0),
+            _stock("S2_US_EQ", atr20=1.0, price=100.0, score=5.0),
+            _stock("S3_US_EQ", atr20=1.0, price=100.0, score=4.0),
+            _stock("S4_US_EQ", atr20=1.0, price=100.0, score=3.0),
+            _stock("S5_US_EQ", atr20=1.0, price=100.0, score=2.0),
+            _stock("L1_US_EQ", atr20=1.0, price=50.0, score=1.0),
+        ]
+        sp600 = {"S1_US_EQ", "S2_US_EQ", "S3_US_EQ", "S4_US_EQ", "S5_US_EQ"}
+        new_buy_orders, rebalance_buy_orders, sell_orders, remaining_cash = portfolio.build_rebalance_orders(
+            ranked,
+            positions_by_ticker={},
+            cash=100000.0,
+            total_equity=10000.0,
+            risk_fraction=0.02,
+            top_n=10,
+            gap_lookback_days=90,
+            rebalance_threshold=0.01,
+            max_position_fraction=0.10,
+            sp600_tickers=sp600,
+            sp600_max_fraction=0.35,
+        )
+
+        self.assertEqual(len(sell_orders), 0)
+        self.assertEqual(len(rebalance_buy_orders), 0)
+        quantities = {order.ticker: order.quantity for order in new_buy_orders}
+
+        # (a) names below the cap are sized normally, (b) the crossing name is untruncated
+        for ticker in ("S1_US_EQ", "S2_US_EQ", "S3_US_EQ", "S4_US_EQ"):
+            self.assertIn(ticker, quantities)
+            self.assertAlmostEqual(quantities[ticker], 10.0, places=3)
+
+        # (c) S&P 600 names past the cap get no allocation at all
+        self.assertNotIn("S5_US_EQ", quantities)
+
+        # (d) non-S&P 600 names are unaffected by the cap
+        self.assertAlmostEqual(quantities["L1_US_EQ"], 20.0, places=3)
+
+        # realised S&P 600 concentration overshoots 35% because the crossing position was completed
+        sp600_value = sum(
+            quantities[ticker] * 100.0 for ticker in quantities if ticker in sp600
+        )
+        self.assertAlmostEqual(sp600_value, 4000.0, places=2)
+        self.assertAlmostEqual(remaining_cash, 95000.0, places=2)
+
+    def test_sp600_cap_does_not_force_sell_existing_holding(self) -> None:
+        ranked = [
+            _stock("S1_US_EQ", atr20=1.0, price=100.0, score=5.0),
+            _stock("S2_US_EQ", atr20=1.0, price=100.0, score=4.0),
+            _stock("S3_US_EQ", atr20=1.0, price=100.0, score=3.0),
+            _stock("S4_US_EQ", atr20=1.0, price=100.0, score=2.0),
+            _stock("S5_US_EQ", atr20=1.0, price=100.0, score=1.0),
+        ]
+        sp600 = {"S1_US_EQ", "S2_US_EQ", "S3_US_EQ", "S4_US_EQ", "S5_US_EQ"}
+        new_buy_orders, rebalance_buy_orders, sell_orders, remaining_cash = portfolio.build_rebalance_orders(
+            ranked,
+            positions_by_ticker={"S5_US_EQ": 10.0},
+            cash=100000.0,
+            total_equity=10000.0,
+            risk_fraction=0.02,
+            top_n=10,
+            gap_lookback_days=90,
+            rebalance_threshold=0.01,
+            max_position_fraction=0.10,
+            sp600_tickers=sp600,
+            sp600_max_fraction=0.35,
+        )
+
+        # (e) the capped-out holding is left exactly as it is: no sell, no buy
+        self.assertEqual([order.ticker for order in sell_orders], [])
+        self.assertNotIn("S5_US_EQ", {order.ticker for order in new_buy_orders})
+        self.assertNotIn("S5_US_EQ", {order.ticker for order in rebalance_buy_orders})
+        self.assertEqual(
+            [order.ticker for order in new_buy_orders],
+            ["S1_US_EQ", "S2_US_EQ", "S3_US_EQ", "S4_US_EQ"],
+        )
+        self.assertAlmostEqual(remaining_cash, 96000.0, places=2)
+
+
+    def test_sp600_cap_still_allows_risk_driven_downsize(self) -> None:
+        ranked = [
+            _stock("S1_US_EQ", atr20=1.0, price=100.0, score=5.0),
+            _stock("S2_US_EQ", atr20=1.0, price=100.0, score=4.0),
+            _stock("S3_US_EQ", atr20=1.0, price=100.0, score=3.0),
+            _stock("S4_US_EQ", atr20=1.0, price=100.0, score=2.0),
+            _stock("S5_US_EQ", atr20=1.0, price=100.0, score=1.0),
+        ]
+        sp600 = {stock.ticker for stock in ranked}
+        # S5 sits past the cap and is held well above its target of 10 qty.
+        new_buy_orders, rebalance_buy_orders, sell_orders, remaining_cash = portfolio.build_rebalance_orders(
+            ranked,
+            positions_by_ticker={"S5_US_EQ": 20.0},
+            cash=100000.0,
+            total_equity=10000.0,
+            risk_fraction=0.02,
+            top_n=10,
+            gap_lookback_days=90,
+            rebalance_threshold=0.01,
+            max_position_fraction=0.10,
+            sp600_tickers=sp600,
+            sp600_max_fraction=0.35,
+        )
+
+        # trimmed toward its target, not liquidated, and never topped up
+        self.assertEqual([order.ticker for order in sell_orders], ["S5_US_EQ"])
+        self.assertAlmostEqual(sell_orders[0].quantity, -10.0, places=3)
+        self.assertNotIn("S5_US_EQ", {order.ticker for order in new_buy_orders})
+        self.assertNotIn("S5_US_EQ", {order.ticker for order in rebalance_buy_orders})
+
+    def test_sp600_cap_of_zero_admits_no_small_caps(self) -> None:
+        ranked = [
+            _stock("S1_US_EQ", atr20=1.0, price=100.0, score=2.0),
+            _stock("L1_US_EQ", atr20=1.0, price=50.0, score=1.0),
+        ]
+        new_buy_orders, rebalance_buy_orders, sell_orders, remaining_cash = portfolio.build_rebalance_orders(
+            ranked,
+            positions_by_ticker={},
+            cash=100000.0,
+            total_equity=10000.0,
+            risk_fraction=0.02,
+            top_n=10,
+            gap_lookback_days=90,
+            rebalance_threshold=0.01,
+            max_position_fraction=0.10,
+            sp600_tickers={"S1_US_EQ"},
+            sp600_max_fraction=0.0,
+        )
+
+        self.assertEqual(len(sell_orders), 0)
+        self.assertEqual([order.ticker for order in new_buy_orders], ["L1_US_EQ"])
+
+
 class PortfolioStateCsvTest(unittest.TestCase):
     def test_save_portfolio_state_csv_includes_strategy_holdings_and_totals(self) -> None:
         positions = [

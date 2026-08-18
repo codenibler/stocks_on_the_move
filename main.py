@@ -530,6 +530,35 @@ def _existing_path(path: Optional[str]) -> Optional[str]:
     return None
 
 
+def _build_sp600_ticker_set(
+    instruments: Sequence[dict],
+    index_membership: Dict[str, Any],
+) -> set[str]:
+    """Trading212 tickers whose S&P index membership is S&P 600.
+
+    Mirrors the label precedence used by the holdings pie in indicators/charts.py:
+    a symbol in S&P 500 or S&P 400 is never counted as S&P 600.
+    """
+    sp600: set[str] = set()
+    for inst in instruments:
+        ticker = inst.get("ticker")
+        if not ticker:
+            continue
+        base_symbol = constituents.normalize_symbol(
+            constituents.extract_trading212_base_symbol(ticker)
+        )
+        indexes = set(index_membership.get(base_symbol) or set())
+        short_name = inst.get("shortName")
+        if short_name:
+            indexes.update(
+                index_membership.get(constituents.normalize_symbol(str(short_name))) or set()
+            )
+        if "SP600" in indexes and "SP500" not in indexes and "SP400" not in indexes:
+            sp600.add(ticker)
+    logger.info("Identified %s S&P 600 tickers among %s matched instruments", len(sp600), len(instruments))
+    return sp600
+
+
 def _build_ticker_name_map(
     instruments: Sequence[dict],
     ranked: Sequence[object],
@@ -982,6 +1011,7 @@ def main() -> None:
         logger.info("No pie instrument value deducted from total equity.")
 
     positions_map = portfolio.extract_position_map(positions, allowed_tickers=top_tickers)
+    sp600_tickers = _build_sp600_ticker_set(matched, index_membership)
     new_buy_orders, rebalance_buy_orders, rebalance_sell_orders, remaining_cash = portfolio.build_rebalance_orders(
         ranked,
         positions_by_ticker=positions_map,
@@ -992,6 +1022,8 @@ def main() -> None:
         gap_lookback_days=strategy_config.gap_lookback_days,
         rebalance_threshold=strategy_config.rebalance_threshold,
         max_position_fraction=strategy_config.max_position_fraction,
+        sp600_tickers=sp600_tickers,
+        sp600_max_fraction=strategy_config.sp600_max_fraction,
     )
 
     if rebalance_sell_orders:

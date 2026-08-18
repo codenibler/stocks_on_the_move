@@ -163,6 +163,8 @@ def build_rebalance_orders(
     gap_lookback_days: int,
     rebalance_threshold: float,
     max_position_fraction: float,
+    sp600_tickers: Iterable[str] = (),
+    sp600_max_fraction: float = 1.0,
 ) -> Tuple[List[OrderRequest], List[OrderRequest], List[OrderRequest], float]:
     new_buy_orders: List[OrderRequest] = []
     rebalance_buy_orders: List[OrderRequest] = []
@@ -172,6 +174,23 @@ def build_rebalance_orders(
     max_position_value = total_equity * max_position_fraction
     cap_label = f"cap{max_position_fraction * 100:.0f}%_qty"
     plans: List[dict] = []
+
+    # S&P 600 concentration cap: walk the ranked list and stop allocating to small caps
+    # once cumulative S&P 600 target value reaches the cap. The position that crosses the
+    # cap is kept at full size, so realised concentration lands slightly above the cap.
+    sp600 = set(sp600_tickers)
+    sp600_cap_value = total_equity * sp600_max_fraction
+    sp600_exposure_value = 0.0
+    # A non-positive cap admits nothing at all; without this the "complete the final
+    # position" rule below would still let the first S&P 600 name through.
+    sp600_capped = sp600_cap_value <= 0
+    logger.info(
+        "S&P 600 concentration cap: %.2f%% of total equity %.2f = %.2f | %s S&P 600 tickers in universe",
+        sp600_max_fraction * 100.0,
+        total_equity,
+        sp600_cap_value,
+        len(sp600),
+    )
 
     for stock in ranked[:top_n]:
         if stock.ticker in seen:
@@ -185,6 +204,47 @@ def build_rebalance_orders(
         target_qty = raw_target_qty
         if max_qty_by_value is not None and max_qty_by_value > 0:
             target_qty = min(raw_target_qty, max_qty_by_value)
+        current_qty = positions_by_ticker.get(stock.ticker, 0.0)
+        is_sp600 = stock.ticker in sp600
+        if is_sp600:
+            if sp600_capped:
+                # Cap already reached: never increase the position, but never force-sell it
+                # either. Clamping to the current quantity still lets the normal
+                # risk-driven downsize through when the target has fallen below it.
+                capped_target_qty = min(target_qty, current_qty)
+                logger.info(
+                    "Capping %s for S&P 600 concentration cap | target_qty=%.3f -> %.3f | held_qty=%.3f "
+                    "| sp600_exposure=%.2f/%.2f (%.2f%% of equity) | reason=sp600_cap_reached",
+                    stock.ticker,
+                    target_qty,
+                    capped_target_qty,
+                    current_qty,
+                    sp600_exposure_value,
+                    sp600_cap_value,
+                    (sp600_exposure_value / total_equity * 100.0) if total_equity > 0 else 0.0,
+                )
+                target_qty = capped_target_qty
+            else:
+                sp600_exposure_value += target_qty * stock.current_price
+                logger.info(
+                    "S&P 600 candidate %s counted toward cap | position_value=%.2f "
+                    "| sp600_exposure=%.2f/%.2f (%.2f%% of equity)",
+                    stock.ticker,
+                    target_qty * stock.current_price,
+                    sp600_exposure_value,
+                    sp600_cap_value,
+                    (sp600_exposure_value / total_equity * 100.0) if total_equity > 0 else 0.0,
+                )
+                if sp600_exposure_value >= sp600_cap_value:
+                    sp600_capped = True
+                    logger.info(
+                        "S&P 600 concentration cap reached at %s (final position completed, not truncated) "
+                        "| sp600_exposure=%.2f/%.2f (%.2f%% of equity) | no further S&P 600 allocation",
+                        stock.ticker,
+                        sp600_exposure_value,
+                        sp600_cap_value,
+                        (sp600_exposure_value / total_equity * 100.0) if total_equity > 0 else 0.0,
+                    )
         logger.info(
             "Position size for %s | ((%.3f) * %.3f) / %.3f = %.3f | %s=%s | final_target_qty=%.3f",
             stock.ticker,
@@ -196,7 +256,6 @@ def build_rebalance_orders(
             f"{max_qty_by_value:.3f}" if max_qty_by_value is not None else "n/a",
             target_qty,
         )
-        current_qty = positions_by_ticker.get(stock.ticker, 0.0)
         is_existing = current_qty > 0
         delta_qty = target_qty - current_qty
         change_pct = None
