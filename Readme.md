@@ -30,7 +30,6 @@ position_size = (risk_factor * total_equity) / ATR20
 # indicator over the last 20 1d candles for the given stock. 
 ```
 The rest of the logic is more case-specific, and if you even made it this far, just read the book at this point... The way I personally manage my portfolio with this strategy is by hosting on [Railway](https://railway.com/?referralCode=QJ3qb6&gad_source=1) and setting a scheduler to execute at a random moment during regular market hours, a kind of wild form of [Staggered Rebalancing](https://www.thinknewfound.com/rebalance-timing-luck) to avoid rebalance timing luck.. Now, however, are the main differences from the original implementation of [Stocks on the Move](https://www.clenow.com/books). 
-- This implementation considers the S&P1500, a composite of the S&P500 Large Caps, S&P400 Mid Caps, and S&P600 Small Caps. 
 - I have a default risk factor of 0.02, compared to the book's 0.01. 
 Note that there are several other smaller variations. I just don't have the time to read the book before finishing this readme.
 
@@ -39,7 +38,7 @@ Note that there are several other smaller variations. I just don't have the time
 When running python3 main.py, which I recommend you set up with some sort of scheduler at the intervals you so desire, the script overrides all env vars you might have set and uses those in .env. I like things this way.
 
 ### 2) Scrape index constituents, cross-reference with Trading212 Instruments
-The script proceeds to scrape all constituents from the Wikipedia pages for the [S&P 500](https://en.wikipedia.org/wiki/List_of_S%26P_500_companies), [S&P 400](https://en.wikipedia.org/wiki/List_of_S%26P_400_companies), and [S&P 600](https://en.wikipedia.org/wiki/List_of_S%26P_600_companies). We then request all tradeable instruments from Trading212 and filter for type=='STOCK' and currency=='USD'. We then check, through an algorithm you can find in the codebase, and match all possible instruments. 
+The script proceeds to scrape all constituents from the Wikipedia page for the [S&P 500](https://en.wikipedia.org/wiki/List_of_S%26P_500_companies), which is the entire traded universe. We then request all tradeable instruments from Trading212 and filter for type=='STOCK' and currency=='USD'. We then check, through an algorithm you can find in the codebase, and match all possible instruments. 
 
 ### 3) Pull market data (yfinance) for momentum window
 With this filtered stock universe, we batch request the last 6mo of 1d candles for stocks, and retry on failed requests. 
@@ -63,7 +62,7 @@ Risk gate is executed. If above 200SMA, new positions are considered. Otherwise,
 We take a snapshot of holdings before any planned changes are reported, and save a pre-rebalance pie chart.
 
 ### 10) Sell positions not in top 100
-If a holding isn't present in the top 100 momentum list, we sell it. This also implicitly drops names that were incompliant with our SMA100 and gap filters, as they never made the ranking.
+If a holding isn't present in the top 100 momentum list, we sell it in full. This also implicitly drops names that were incompliant with our SMA100 and gap filters, as they never made the ranking. Holdings that are outside the traded universe altogether (for instance S&P 400 or S&P 600 names left over from an earlier configuration) are likewise liquidated completely, and are reported with the reason `not_in_sp500_universe`.
 
 ### 11) Compute total_equity and Size Positions
 We pull availableToTrade cash and compute total equity (cash + holdings value). This is the base for position sizing, done with ATR. Orders are built for rebalances (buys/sells) and new positions. Rebalance threshold and max position caps are applied here.
@@ -96,7 +95,7 @@ All run outputs live under logs/{today}. The main things you’ll care about:
 Everything is configured through .env. If you don’t have one, copy dotenvstructure.txt and rename it to .env. I’d start by editing:
 - Trading212 credentials and environment
 - Top N, SMA, gap threshold, and risk fraction
-- SP400/SP600 tickers (used for index charts)
+- SP400/SP600 tickers (used for the report's index charts and the three-index benchmark only; these indices are never traded)
 - Chart font / chart font path
 - Telegram bot settings (if you want notifications)
 

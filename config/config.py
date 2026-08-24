@@ -6,6 +6,8 @@ from typing import Optional
 
 from dotenv import load_dotenv
 
+from config.env import env_bool
+
 load_dotenv(override=True)
 
 
@@ -42,7 +44,6 @@ class StrategyConfig:
     sp600_ticker: str
     rebalance_threshold: float
     max_position_fraction: float
-    sp600_max_fraction: float
     no_data_abort_threshold: int
 
 
@@ -61,13 +62,6 @@ class TelegramConfig:
     user_id: str
     timeout_seconds: float
     send_delay_seconds: float
-
-
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
 def _normalize_base_url(base_url: Optional[str]) -> Optional[str]:
@@ -142,7 +136,6 @@ def get_strategy_config() -> StrategyConfig:
         sp600_ticker=os.getenv("SP600_TICKER", "^SP600"),
         rebalance_threshold=float(os.getenv("REBALANCE_THRESHOLD", "0.01")),
         max_position_fraction=float(os.getenv("MAX_POSITION_FRACTION", "0.10")),
-        sp600_max_fraction=float(os.getenv("SP600_MAX_FRACTION", "0.40")),
         no_data_abort_threshold=int(os.getenv("NO_DATA_ABORT_THRESHOLD", "250")),
     )
 
@@ -158,7 +151,7 @@ def get_runtime_config() -> RuntimeConfig:
 
 def get_telegram_config() -> TelegramConfig:
     return TelegramConfig(
-        enabled=_env_bool("TELEGRAM_ENABLED", default=False),
+        enabled=env_bool("TELEGRAM_ENABLED", default=False),
         api_token=os.getenv("TELEGRAM_API_TOKEN", ""),
         user_id=os.getenv("TELEGRAM_USER_ID", ""),
         timeout_seconds=float(os.getenv("TELEGRAM_TIMEOUT_SECONDS", "30")),

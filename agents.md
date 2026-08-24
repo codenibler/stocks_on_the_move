@@ -1,10 +1,8 @@
-This is a DEMO automated implementation of Andreas Clenow's Stocks on the Move Asset Management strategy. It trades the S&P1500, or (S&P500 + S&P400 + S&P600), uses the Trading212 api, for which you have the documentation on ./api_docs/212_api.json. You will log in rich detail, and logs for each run will be stored in logs/{today}, as well as printed to stdout. The strategy logic is as follows.
+This is a DEMO automated implementation of Andreas Clenow's Stocks on the Move Asset Management strategy. It trades the S&P500 only, uses the Trading212 api, for which you have the documentation on ./api_docs/212_api.json. You will log in rich detail, and logs for each run will be stored in logs/{today}, as well as printed to stdout. The strategy logic is as follows.
 
-1) Every time python3 main.py is executed, you will scrape our tickers from wikipedia. Since we are trading the S&P1500, the links are the following:
-- https://en.wikipedia.org/wiki/List_of_S%26P_400_companies
+1) Every time python3 main.py is executed, you will scrape our tickers from wikipedia. Since we are trading the S&P500, the link is the following:
 - https://en.wikipedia.org/wiki/List_of_S%26P_500_companies
-- https://en.wikipedia.org/wiki/List_of_S%26P_600_companies
-This will return a list of the current, up to date constituents of the index we are trading. 
+This will return a list of the current, up to date constituents of the index we are trading. The S&P 400 and S&P 600 are used only as report benchmarks (SP400_TICKER / SP600_TICKER); they are never part of the traded universe. 
 
 2) We will request all tradeable instruments from Trading212 with the "https://demo.trading212.com/api/v0/equity/metadata/instruments" endpoint, and filter them so that *currencyCode* == 'USD' and *type* == 'STOCK'. Then, we cross reference with the ones that we scraped from wikipedia. Reuse the matching algorithm you find in constituents.py.
 
@@ -13,7 +11,7 @@ This will return a list of the current, up to date constituents of the index we 
 4) When this has been done, we check whether the S&P500 is ABOVE its 200SMA. If we are NOT above our 200SMA, we execute step 5 and exit the program. Otherwise, we execute everything else. 
 
 5) We will then request all open positions on the account. For every single holding, WE ONLY CONSIDER AS A HOLDING THE **quantityAvailableForTrading**. Once you have the holdings now, you run them through the following guantlet.
-- If a holding is not present in the top 100 of our momentum rankings, all of it should be sold. Since the top 100 of the momentum rankings also does not include high momentum stocks which have gapped >= 15% or are below their SMA100, then these are dropped implicitly.
+- If a holding is not present in the top 100 of our momentum rankings, all of it should be sold. Since the top 100 of the momentum rankings also does not include high momentum stocks which have gapped >= 15% or are below their SMA100, then these are dropped implicitly. A holding that is not in the S&P 500 universe at all (e.g. a legacy S&P 400 / S&P 600 name) is also sold in full, with the reason not_in_sp500_universe.
 
 6) Once we've sold the dropout stocks, we request our free cash. This is requested through the account/summary endpoint, where you take ONLY the **availableToTrade** cash attribute from the response. Them you compute total_equity, which is the total cash we requested + the holdings we still have in value. With these, we start from the top of our momentum ranked list and calculate position sizing as (0.02 * (total_equity)) / ATR20. while cash is >0. 
 

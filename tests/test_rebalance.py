@@ -1,3 +1,4 @@
+import ast
 import csv
 import os
 import sys
@@ -49,6 +50,44 @@ class RebalanceOrdersTest(unittest.TestCase):
             portfolio.account_currency_to_usd_factor("EUR", eur_usd_rate=None)
         with self.assertRaises(ValueError):
             portfolio.account_currency_to_usd_factor("GBP", eur_usd_rate=1.15)
+
+    def test_out_of_universe_holding_is_fully_liquidated_with_explicit_reason(self) -> None:
+        # MID/SMALL are legacy S&P 400 / S&P 600 holdings: absent from both the
+        # ranking and the matched S&P 500 universe.
+        positions = [
+            {"instrument": {"ticker": "KEEP_US_EQ"}, "quantityAvailableForTrading": 4.0},
+            {"instrument": {"ticker": "DROP_US_EQ"}, "quantityAvailableForTrading": 7.5},
+            {"instrument": {"ticker": "MID_US_EQ"}, "quantityAvailableForTrading": 12.25},
+            {"instrument": {"ticker": "SMALL_US_EQ"}, "quantityAvailableForTrading": 3.0},
+        ]
+
+        orders = portfolio.build_sell_orders(
+            positions,
+            keep_tickers=["KEEP_US_EQ"],
+            drop_reasons={"DROP_US_EQ": "below_sma"},
+            universe_tickers=["KEEP_US_EQ", "DROP_US_EQ"],
+        )
+
+        by_ticker = {order.ticker: order for order in orders}
+        self.assertNotIn("KEEP_US_EQ", by_ticker)
+        # entire held quantity is sold, not merely excluded from new buys
+        self.assertAlmostEqual(by_ticker["MID_US_EQ"].quantity, -12.25, places=3)
+        self.assertAlmostEqual(by_ticker["SMALL_US_EQ"].quantity, -3.0, places=3)
+        self.assertEqual(by_ticker["MID_US_EQ"].reason, portfolio.OUT_OF_UNIVERSE_REASON)
+        self.assertEqual(by_ticker["SMALL_US_EQ"].reason, portfolio.OUT_OF_UNIVERSE_REASON)
+        # in-universe dropouts keep their analysis reason
+        self.assertEqual(by_ticker["DROP_US_EQ"].reason, "below_sma")
+
+    def test_build_sell_orders_without_universe_keeps_default_reason(self) -> None:
+        positions = [
+            {"instrument": {"ticker": "DROP_US_EQ"}, "quantityAvailableForTrading": 2.0},
+        ]
+
+        orders = portfolio.build_sell_orders(positions, keep_tickers=[])
+
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(orders[0].reason, portfolio.DEFAULT_DROP_REASON)
+        self.assertAlmostEqual(orders[0].quantity, -2.0, places=3)
 
     def test_planned_sell_proceeds_use_account_currency_value(self) -> None:
         positions = [
@@ -163,139 +202,145 @@ class RebalanceOrdersTest(unittest.TestCase):
         self.assertAlmostEqual(remaining_cash, 0.0, places=2)
 
 
-    def test_sp600_cap_completes_crossing_position_then_stops_allocating(self) -> None:
-        # Each S&P 600 name below is value-capped to 10% of equity ($1000), so the
-        # 35% cap ($3500) is crossed by the fourth one, which must still be filled whole.
-        ranked = [
-            _stock("S1_US_EQ", atr20=1.0, price=100.0, score=6.0),
-            _stock("S2_US_EQ", atr20=1.0, price=100.0, score=5.0),
-            _stock("S3_US_EQ", atr20=1.0, price=100.0, score=4.0),
-            _stock("S4_US_EQ", atr20=1.0, price=100.0, score=3.0),
-            _stock("S5_US_EQ", atr20=1.0, price=100.0, score=2.0),
-            _stock("L1_US_EQ", atr20=1.0, price=50.0, score=1.0),
+
+class HoldingsValueTest(unittest.TestCase):
+    """Guards bug_008: the total-equity fallback must value *every* holding."""
+
+    @staticmethod
+    def _positions() -> list[dict]:
+        return [
+            # Still in the top-N.
+            {
+                "instrument": {"ticker": "KEEP_US_EQ"},
+                "quantityAvailableForTrading": 10.0,
+                "currentPrice": 20.0,
+            },
+            # Dropout: below SMA100 / gap-excluded / rank > top_n.
+            {
+                "instrument": {"ticker": "DROP_US_EQ"},
+                "quantityAvailableForTrading": 5.0,
+                "currentPrice": 40.0,
+            },
+            # Legacy out-of-universe S&P 400 holding awaiting liquidation.
+            {
+                "instrument": {"ticker": "MID_US_EQ"},
+                "quantityAvailableForTrading": 2.0,
+                "currentPrice": 100.0,
+            },
         ]
-        sp600 = {"S1_US_EQ", "S2_US_EQ", "S3_US_EQ", "S4_US_EQ", "S5_US_EQ"}
-        new_buy_orders, rebalance_buy_orders, sell_orders, remaining_cash = portfolio.build_rebalance_orders(
-            ranked,
-            positions_by_ticker={},
-            cash=100000.0,
-            total_equity=10000.0,
-            risk_fraction=0.02,
-            top_n=10,
-            gap_lookback_days=90,
-            rebalance_threshold=0.01,
-            max_position_fraction=0.10,
-            sp600_tickers=sp600,
-            sp600_max_fraction=0.35,
+
+    def test_holdings_value_counts_every_position_by_default(self) -> None:
+        # 200 + 200 + 200: dropouts are still real equity until they are sold, so
+        # the fallback total equity (cash + holdings) must not omit them.
+        self.assertAlmostEqual(
+            portfolio.calculate_holdings_value(self._positions()),
+            600.0,
         )
 
-        self.assertEqual(len(sell_orders), 0)
-        self.assertEqual(len(rebalance_buy_orders), 0)
-        quantities = {order.ticker: order.quantity for order in new_buy_orders}
-
-        # (a) names below the cap are sized normally, (b) the crossing name is untruncated
-        for ticker in ("S1_US_EQ", "S2_US_EQ", "S3_US_EQ", "S4_US_EQ"):
-            self.assertIn(ticker, quantities)
-            self.assertAlmostEqual(quantities[ticker], 10.0, places=3)
-
-        # (c) S&P 600 names past the cap get no allocation at all
-        self.assertNotIn("S5_US_EQ", quantities)
-
-        # (d) non-S&P 600 names are unaffected by the cap
-        self.assertAlmostEqual(quantities["L1_US_EQ"], 20.0, places=3)
-
-        # realised S&P 600 concentration overshoots 35% because the crossing position was completed
-        sp600_value = sum(
-            quantities[ticker] * 100.0 for ticker in quantities if ticker in sp600
+    def test_holdings_value_still_filters_when_keep_tickers_given(self) -> None:
+        self.assertAlmostEqual(
+            portfolio.calculate_holdings_value(
+                self._positions(),
+                keep_tickers=["KEEP_US_EQ"],
+            ),
+            200.0,
         )
-        self.assertAlmostEqual(sp600_value, 4000.0, places=2)
-        self.assertAlmostEqual(remaining_cash, 95000.0, places=2)
 
-    def test_sp600_cap_does_not_force_sell_existing_holding(self) -> None:
-        ranked = [
-            _stock("S1_US_EQ", atr20=1.0, price=100.0, score=5.0),
-            _stock("S2_US_EQ", atr20=1.0, price=100.0, score=4.0),
-            _stock("S3_US_EQ", atr20=1.0, price=100.0, score=3.0),
-            _stock("S4_US_EQ", atr20=1.0, price=100.0, score=2.0),
-            _stock("S5_US_EQ", atr20=1.0, price=100.0, score=1.0),
+    def test_holdings_value_skips_unpriced_and_empty_positions(self) -> None:
+        positions = [
+            {
+                "instrument": {"ticker": "GOOD_US_EQ"},
+                "quantityAvailableForTrading": 3.0,
+                "currentPrice": 10.0,
+            },
+            {
+                "instrument": {"ticker": "NOPRICE_US_EQ"},
+                "quantityAvailableForTrading": 3.0,
+                "currentPrice": None,
+            },
+            {
+                "instrument": {"ticker": "ZERO_US_EQ"},
+                "quantityAvailableForTrading": 0.0,
+                "currentPrice": 10.0,
+            },
+            {"instrument": {}, "quantityAvailableForTrading": 3.0, "currentPrice": 10.0},
         ]
-        sp600 = {"S1_US_EQ", "S2_US_EQ", "S3_US_EQ", "S4_US_EQ", "S5_US_EQ"}
-        new_buy_orders, rebalance_buy_orders, sell_orders, remaining_cash = portfolio.build_rebalance_orders(
-            ranked,
-            positions_by_ticker={"S5_US_EQ": 10.0},
-            cash=100000.0,
-            total_equity=10000.0,
-            risk_fraction=0.02,
-            top_n=10,
-            gap_lookback_days=90,
-            rebalance_threshold=0.01,
-            max_position_fraction=0.10,
-            sp600_tickers=sp600,
-            sp600_max_fraction=0.35,
+        self.assertAlmostEqual(portfolio.calculate_holdings_value(positions), 30.0)
+
+
+class RiskOffOrderPlanTest(unittest.TestCase):
+    """Guards bug_016: a risk-off plan carries dropout sells but no ATR trims.
+
+    ``main()`` cannot be executed here (it drives the live Trading212 and
+    Telegram APIs), so the ordering invariant is asserted against the parsed
+    source instead of by running it.
+    """
+
+    @staticmethod
+    def _main_function() -> ast.FunctionDef:
+        with open(os.path.join(PROJECT_ROOT, "main.py"), encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == "main":
+                return node
+        raise AssertionError("main() not found in main.py")
+
+    @staticmethod
+    def _index_of_if_on_name(body: list, name: str) -> int | None:
+        for index, statement in enumerate(body):
+            if (
+                isinstance(statement, ast.If)
+                and isinstance(statement.test, ast.Name)
+                and statement.test.id == name
+            ):
+                return index
+        return None
+
+    @staticmethod
+    def _index_of_risk_off_gate(body: list) -> int | None:
+        for index, statement in enumerate(body):
+            test = getattr(statement, "test", None)
+            if (
+                isinstance(statement, ast.If)
+                and isinstance(test, ast.UnaryOp)
+                and isinstance(test.op, ast.Not)
+                and isinstance(test.operand, ast.Name)
+                and test.operand.id == "risk_on"
+            ):
+                return index
+        return None
+
+    def test_rebalance_sell_trims_are_planned_only_after_the_risk_off_gate(self) -> None:
+        body = self._main_function().body
+        risk_off_index = self._index_of_risk_off_gate(body)
+        rebalance_sell_index = self._index_of_if_on_name(body, "rebalance_sell_orders")
+
+        self.assertIsNotNone(risk_off_index, "`if not risk_on:` gate not found in main()")
+        self.assertIsNotNone(
+            rebalance_sell_index, "`if rebalance_sell_orders:` block not found in main()"
+        )
+        self.assertGreater(
+            rebalance_sell_index,
+            risk_off_index,
+            "rebalance_sell trims must not be planned before the risk-off gate: "
+            "risk-off exits only on gap >= 15%, price < SMA100 or rank outside top_n",
         )
 
-        # (e) the capped-out holding is left exactly as it is: no sell, no buy
-        self.assertEqual([order.ticker for order in sell_orders], [])
-        self.assertNotIn("S5_US_EQ", {order.ticker for order in new_buy_orders})
-        self.assertNotIn("S5_US_EQ", {order.ticker for order in rebalance_buy_orders})
-        self.assertEqual(
-            [order.ticker for order in new_buy_orders],
-            ["S1_US_EQ", "S2_US_EQ", "S3_US_EQ", "S4_US_EQ"],
+    def test_risk_off_gate_returns_and_dropout_sells_are_planned_before_it(self) -> None:
+        body = self._main_function().body
+        risk_off_index = self._index_of_risk_off_gate(body)
+        self.assertIsNotNone(risk_off_index)
+
+        # Dropout (initial_sell) orders must still be planned in both regimes.
+        sell_orders_index = self._index_of_if_on_name(body, "sell_orders")
+        self.assertIsNotNone(sell_orders_index, "`if sell_orders:` block not found in main()")
+        self.assertLess(sell_orders_index, risk_off_index)
+
+        risk_off_branch = body[risk_off_index]
+        self.assertTrue(
+            any(isinstance(node, ast.Return) for node in ast.walk(risk_off_branch)),
+            "the risk-off branch must return before any buy/trim planning",
         )
-        self.assertAlmostEqual(remaining_cash, 96000.0, places=2)
-
-
-    def test_sp600_cap_still_allows_risk_driven_downsize(self) -> None:
-        ranked = [
-            _stock("S1_US_EQ", atr20=1.0, price=100.0, score=5.0),
-            _stock("S2_US_EQ", atr20=1.0, price=100.0, score=4.0),
-            _stock("S3_US_EQ", atr20=1.0, price=100.0, score=3.0),
-            _stock("S4_US_EQ", atr20=1.0, price=100.0, score=2.0),
-            _stock("S5_US_EQ", atr20=1.0, price=100.0, score=1.0),
-        ]
-        sp600 = {stock.ticker for stock in ranked}
-        # S5 sits past the cap and is held well above its target of 10 qty.
-        new_buy_orders, rebalance_buy_orders, sell_orders, remaining_cash = portfolio.build_rebalance_orders(
-            ranked,
-            positions_by_ticker={"S5_US_EQ": 20.0},
-            cash=100000.0,
-            total_equity=10000.0,
-            risk_fraction=0.02,
-            top_n=10,
-            gap_lookback_days=90,
-            rebalance_threshold=0.01,
-            max_position_fraction=0.10,
-            sp600_tickers=sp600,
-            sp600_max_fraction=0.35,
-        )
-
-        # trimmed toward its target, not liquidated, and never topped up
-        self.assertEqual([order.ticker for order in sell_orders], ["S5_US_EQ"])
-        self.assertAlmostEqual(sell_orders[0].quantity, -10.0, places=3)
-        self.assertNotIn("S5_US_EQ", {order.ticker for order in new_buy_orders})
-        self.assertNotIn("S5_US_EQ", {order.ticker for order in rebalance_buy_orders})
-
-    def test_sp600_cap_of_zero_admits_no_small_caps(self) -> None:
-        ranked = [
-            _stock("S1_US_EQ", atr20=1.0, price=100.0, score=2.0),
-            _stock("L1_US_EQ", atr20=1.0, price=50.0, score=1.0),
-        ]
-        new_buy_orders, rebalance_buy_orders, sell_orders, remaining_cash = portfolio.build_rebalance_orders(
-            ranked,
-            positions_by_ticker={},
-            cash=100000.0,
-            total_equity=10000.0,
-            risk_fraction=0.02,
-            top_n=10,
-            gap_lookback_days=90,
-            rebalance_threshold=0.01,
-            max_position_fraction=0.10,
-            sp600_tickers={"S1_US_EQ"},
-            sp600_max_fraction=0.0,
-        )
-
-        self.assertEqual(len(sell_orders), 0)
-        self.assertEqual([order.ticker for order in new_buy_orders], ["L1_US_EQ"])
 
 
 class PortfolioStateCsvTest(unittest.TestCase):

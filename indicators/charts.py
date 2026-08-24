@@ -386,7 +386,10 @@ def plot_holdings_pie(
             "CASH": "#9ca3af",
         }
         counts = {"SP500": 0, "SP400": 0, "SP600": 0, "UNIDENTIFIED": 0, "CASH": 0}
-        ordered_labels = ["SP500", "SP400", "SP600", "CASH"]
+        # UNIDENTIFIED must stay in the ordering: holdings outside the traded
+        # universe (legacy S&P 400/600 names) would otherwise be dropped from the
+        # pie entirely and skew every remaining slice's percentage.
+        ordered_labels = ["SP500", "SP400", "SP600", "UNIDENTIFIED", "CASH"]
         labeled_holdings: List[tuple[str, float, str]] = []
         for ticker, value in holdings:
             ticker_key = normalize_symbol(ticker)
@@ -411,8 +414,6 @@ def plot_holdings_pie(
             group.sort(key=lambda item: item[1], reverse=True)
             counts[label] += len(group)
             ordered_holdings.extend(group)
-        counts["UNIDENTIFIED"] += sum(1 for item in labeled_holdings if item[2] == "UNIDENTIFIED")
-        counts["CASH"] += sum(1 for item in labeled_holdings if item[2] == "CASH")
 
         labels = [item[0] for item in ordered_holdings]
         values = [item[1] for item in ordered_holdings]
@@ -475,11 +476,15 @@ def plot_holdings_pie(
             Patch(facecolor=color_map["SP400"], label="S&P 400 (Mid Caps)"),
             Patch(facecolor=color_map["SP600"], label="S&P 600 (Small Caps)"),
         ]
+        if counts["UNIDENTIFIED"]:
+            legend_handles.append(
+                Patch(facecolor=color_map["UNIDENTIFIED"], label="Not in universe")
+            )
         ax.legend(
             handles=legend_handles,
             loc="upper center",
             bbox_to_anchor=(0.5, -0.06),
-            ncol=3,
+            ncol=len(legend_handles),
             frameon=False,
         )
     fig.tight_layout()

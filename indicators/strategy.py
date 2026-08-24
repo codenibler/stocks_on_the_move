@@ -4,7 +4,7 @@ import ast
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -34,7 +34,9 @@ def _slice_lookback(df: pd.DataFrame, lookback: str) -> pd.DataFrame:
     offset = _lookback_to_offset(lookback)
     if offset is None:
         return df
-    cutoff = datetime.utcnow() - offset
+    # datetime.utcnow() is deprecated in Python 3.12+; this produces the same
+    # tz-naive UTC value, which is what the tz-naive price index compares against.
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - offset
     if not isinstance(df.index, pd.DatetimeIndex):
         df = df.copy()
         df.index = pd.to_datetime(df.index, errors="coerce")

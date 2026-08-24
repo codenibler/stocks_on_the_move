@@ -8,10 +8,8 @@ TRADING212_TIMEOUT_SECONDS=30 # Request timeout (seconds).
 TRADING212_RETRIES=3          # Retry count for API requests
 TRADING212_RETRY_SLEEP=1      # Retry wait (seconds)
 
-# ============ Index Constituents ============
+# ============ Index Constituents (traded universe: S&P 500 only) ============
 SP500_CONSTITUENTS=https://en.wikipedia.org/wiki/List_of_S%26P_500_companies  
-SP400_CONSTITUENTS=https://en.wikipedia.org/wiki/List_of_S%26P_400_companies  
-SP600_CONSTITUENTS=https://en.wikipedia.org/wiki/List_of_S%26P_600_companies  
 WIKIPEDIA_USER_AGENT=sotm-constituents/0.1 (+https://example.com)               # Wikipedia user agent
 
 # ============ Strategy Parameters ============
@@ -41,8 +39,8 @@ NO_DATA_ABORT_THRESHOLD=250 # If 250+ stocks yield no data from yf, somethings w
 SHARE_CLASS_EXCLUSIONS=[(GOOG, GOOGL), (FOXA, FOXB)]  # Prefer first symbol if both present.
 SP500_TICKER=^GSPC          # S&P500 ticker on yfinance.
 SP500_LOOKBACK=1y           # S&P500 lookback for yfinance data fetch.
-SP400_TICKER=^SP400         # S&P400 ticker on yfinance.
-SP600_TICKER=^SP600         # S&P600 ticker on yfinance.
+SP400_TICKER=^SP400         # S&P400 ticker on yfinance (report charts/benchmark only, not traded).
+SP600_TICKER=^SP600         # S&P600 ticker on yfinance (report charts/benchmark only, not traded).
 
 # ============ Charting ============
 CHART_FONT='Cascadia Code'       # Chart font family.

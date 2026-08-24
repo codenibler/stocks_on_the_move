@@ -7,6 +7,13 @@ from config.classes import AnalyzedStock, OrderRequest
 
 logger = logging.getLogger(__name__)
 
+# Sell reason for a holding that is not part of the traded universe at all, e.g. a
+# legacy S&P 400 / S&P 600 name held from before the S&P 500-only switch. Such a
+# holding never reaches the momentum ranking, so without this it would be reported
+# with the misleading default reason below.
+OUT_OF_UNIVERSE_REASON = "not_in_sp500_universe"
+DEFAULT_DROP_REASON = "ranked_position > top_n"
+
 
 def account_currency_to_usd_factor(
     account_currency: str,
@@ -49,11 +56,21 @@ def build_sell_orders(
     *,
     keep_tickers: Iterable[str],
     drop_reasons: dict[str, str] | None = None,
+    universe_tickers: Iterable[str] | None = None,
 ) -> List[OrderRequest]:
+    """Emit a full SELL for every held position that is not in ``keep_tickers``.
+
+    ``universe_tickers`` is the set of tickers that make up the traded universe
+    (the matched S&P 500 instruments). A holding outside it is liquidated with
+    the explicit ``not_in_sp500_universe`` reason instead of the ranking default,
+    because it was never a ranking candidate in the first place.
+    """
     keep = set(keep_tickers)
+    universe = set(universe_tickers) if universe_tickers is not None else None
     if drop_reasons is None:
         drop_reasons = {}
     orders: List[OrderRequest] = []
+    out_of_universe = 0
     for position in positions:
         instrument = position.get("instrument", {})
         ticker = instrument.get("ticker")
@@ -64,10 +81,18 @@ def build_sell_orders(
             continue
         if ticker in keep:
             continue
-        reason = drop_reasons.get(ticker, "ranked_position > top_n")
+        if universe is not None and ticker not in universe:
+            reason = OUT_OF_UNIVERSE_REASON
+            out_of_universe += 1
+        else:
+            reason = drop_reasons.get(ticker, DEFAULT_DROP_REASON)
         orders.append(OrderRequest(ticker=ticker, quantity=-qty, reason=reason))
         logger.debug("Sell reason lookup for %s -> %s", ticker, reason)
         logger.info("Scheduled sell for %s quantity=%s reason=%s", ticker, qty, reason)
+    if universe is not None:
+        logger.info(
+            "Holdings outside the traded universe fully liquidated: %s", out_of_universe
+        )
     logger.info("Total sell orders scheduled: %s", len(orders))
     return orders
 
@@ -75,14 +100,24 @@ def build_sell_orders(
 def calculate_holdings_value(
     positions: Iterable[dict],
     *,
-    keep_tickers: Iterable[str],
+    keep_tickers: Iterable[str] | None = None,
 ) -> float:
-    keep = set(keep_tickers)
+    """Market value of held positions.
+
+    ``keep_tickers=None`` (the default) values *every* held position, which is
+    what total-equity calculations need: dropouts (below-SMA, gap-excluded,
+    rank > top_n, legacy out-of-universe S&P 400/600 names) are still real
+    equity until they are actually sold. Pass ``keep_tickers`` only when the
+    caller genuinely wants the value restricted to that subset.
+    """
+    keep = set(keep_tickers) if keep_tickers is not None else None
     total_value = 0.0
     for position in positions:
         instrument = position.get("instrument", {})
         ticker = instrument.get("ticker")
-        if not ticker or ticker not in keep:
+        if not ticker:
+            continue
+        if keep is not None and ticker not in keep:
             continue
         qty = float(position.get("quantityAvailableForTrading") or 0.0)
         price = position.get("currentPrice")
@@ -163,8 +198,6 @@ def build_rebalance_orders(
     gap_lookback_days: int,
     rebalance_threshold: float,
     max_position_fraction: float,
-    sp600_tickers: Iterable[str] = (),
-    sp600_max_fraction: float = 1.0,
 ) -> Tuple[List[OrderRequest], List[OrderRequest], List[OrderRequest], float]:
     new_buy_orders: List[OrderRequest] = []
     rebalance_buy_orders: List[OrderRequest] = []
@@ -174,23 +207,6 @@ def build_rebalance_orders(
     max_position_value = total_equity * max_position_fraction
     cap_label = f"cap{max_position_fraction * 100:.0f}%_qty"
     plans: List[dict] = []
-
-    # S&P 600 concentration cap: walk the ranked list and stop allocating to small caps
-    # once cumulative S&P 600 target value reaches the cap. The position that crosses the
-    # cap is kept at full size, so realised concentration lands slightly above the cap.
-    sp600 = set(sp600_tickers)
-    sp600_cap_value = total_equity * sp600_max_fraction
-    sp600_exposure_value = 0.0
-    # A non-positive cap admits nothing at all; without this the "complete the final
-    # position" rule below would still let the first S&P 600 name through.
-    sp600_capped = sp600_cap_value <= 0
-    logger.info(
-        "S&P 600 concentration cap: %.2f%% of total equity %.2f = %.2f | %s S&P 600 tickers in universe",
-        sp600_max_fraction * 100.0,
-        total_equity,
-        sp600_cap_value,
-        len(sp600),
-    )
 
     for stock in ranked[:top_n]:
         if stock.ticker in seen:
@@ -205,46 +221,6 @@ def build_rebalance_orders(
         if max_qty_by_value is not None and max_qty_by_value > 0:
             target_qty = min(raw_target_qty, max_qty_by_value)
         current_qty = positions_by_ticker.get(stock.ticker, 0.0)
-        is_sp600 = stock.ticker in sp600
-        if is_sp600:
-            if sp600_capped:
-                # Cap already reached: never increase the position, but never force-sell it
-                # either. Clamping to the current quantity still lets the normal
-                # risk-driven downsize through when the target has fallen below it.
-                capped_target_qty = min(target_qty, current_qty)
-                logger.info(
-                    "Capping %s for S&P 600 concentration cap | target_qty=%.3f -> %.3f | held_qty=%.3f "
-                    "| sp600_exposure=%.2f/%.2f (%.2f%% of equity) | reason=sp600_cap_reached",
-                    stock.ticker,
-                    target_qty,
-                    capped_target_qty,
-                    current_qty,
-                    sp600_exposure_value,
-                    sp600_cap_value,
-                    (sp600_exposure_value / total_equity * 100.0) if total_equity > 0 else 0.0,
-                )
-                target_qty = capped_target_qty
-            else:
-                sp600_exposure_value += target_qty * stock.current_price
-                logger.info(
-                    "S&P 600 candidate %s counted toward cap | position_value=%.2f "
-                    "| sp600_exposure=%.2f/%.2f (%.2f%% of equity)",
-                    stock.ticker,
-                    target_qty * stock.current_price,
-                    sp600_exposure_value,
-                    sp600_cap_value,
-                    (sp600_exposure_value / total_equity * 100.0) if total_equity > 0 else 0.0,
-                )
-                if sp600_exposure_value >= sp600_cap_value:
-                    sp600_capped = True
-                    logger.info(
-                        "S&P 600 concentration cap reached at %s (final position completed, not truncated) "
-                        "| sp600_exposure=%.2f/%.2f (%.2f%% of equity) | no further S&P 600 allocation",
-                        stock.ticker,
-                        sp600_exposure_value,
-                        sp600_cap_value,
-                        (sp600_exposure_value / total_equity * 100.0) if total_equity > 0 else 0.0,
-                    )
         logger.info(
             "Position size for %s | ((%.3f) * %.3f) / %.3f = %.3f | %s=%s | final_target_qty=%.3f",
             stock.ticker,

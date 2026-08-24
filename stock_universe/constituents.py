@@ -27,9 +27,7 @@ _WIKIPEDIA_USER_AGENT = os.getenv(
     "sotm-constituents/0.1 (+https://example.com)",
 )
 DEFAULT_CONSTITUENT_LINKS = [
-    "https://en.wikipedia.org/wiki/List_of_S%26P_400_companies",
     "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies",
-    "https://en.wikipedia.org/wiki/List_of_S%26P_600_companies",
 ]
 
 
@@ -39,9 +37,31 @@ def load_constituent_links(env_path: str = ".env") -> List[str]:
     if not links:
         links = _extract_links(os.environ)
     if not links:
-        logger.info("No constituent links configured; using default S&P URLs.")
+        logger.info("No constituent links configured; using default S&P 500 URL.")
         links = list(DEFAULT_CONSTITUENT_LINKS)
-    return links
+    return _filter_sp500_links(links)
+
+
+def _filter_sp500_links(links: Iterable[str]) -> List[str]:
+    """The traded universe is the S&P 500 only.
+
+    Any *_CONSTITUENTS entry left over in .env or the process environment that
+    points at another index (S&P 400 / S&P 600) is dropped here so a stale
+    variable can never quietly widen the universe back to the S&P 1500.
+    """
+    kept: List[str] = []
+    for link in links:
+        if _infer_index_label(link) == "SP500":
+            kept.append(link)
+        else:
+            logger.warning(
+                "Ignoring non-S&P 500 constituent link (universe is S&P 500 only): %s",
+                link,
+            )
+    if not kept:
+        logger.warning("No S&P 500 constituent link configured; using the default S&P 500 URL.")
+        kept = list(DEFAULT_CONSTITUENT_LINKS)
+    return kept
 
 
 def scrape_wikipedia_constituents(

@@ -18,6 +18,7 @@ from config.config import (
     get_telegram_config,
     get_trading212_config,
 )
+from config.env import env_bool, env_float
 from config.logging_utils import setup_logging
 from data_fetching import market_data
 from execution import portfolio
@@ -30,25 +31,8 @@ from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "y", "on"}
 
-
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        logger.warning("Invalid %s value %r; using default %.2f", name, raw, default)
-        return default
-
-
-if _env_bool("YFINANCE_DEBUG_MODE_ON", default=False) or _env_bool("DEBUG_MODE_ON", default=False):
+if env_bool("YFINANCE_DEBUG_MODE_ON", default=False) or env_bool("DEBUG_MODE_ON", default=False):
     yf.enable_debug_mode()
 
 RANKING_CHART_FILENAMES = (
@@ -215,7 +199,7 @@ def _sleep_with_progress(seconds: float, *, label: str) -> None:
 
 
 def _sleep_for_summary_rate_limit() -> None:
-    delay = max(0.0, _env_float("SUMMARY_RATE_LIMIT_SECONDS", 5.0))
+    delay = max(0.0, env_float("SUMMARY_RATE_LIMIT_SECONDS", 5.0))
     time.sleep(delay)
 
 
@@ -330,9 +314,9 @@ def _format_telegram_message(
         f"These are the results from your {now} rebalance:",
         "",
         f"<b>Universe Scraped</b>: {scraped} symbols",
-        f"    S&P 500: {index_counts.get('SP500', 0)}",
-        f"    S&P 400: {index_counts.get('SP400', 0)}",
-        f"    S&P 600: {index_counts.get('SP600', 0)}",
+        f"    S&amp;P 500: {index_counts.get('SP500', 0)}",
+        f"    S&amp;P 400: {index_counts.get('SP400', 0)}",
+        f"    S&amp;P 600: {index_counts.get('SP600', 0)}",
         f"<b>Matched Instruments</b>: {matched}",
         f"    Normalized base ticker matches: {match_stats.get('base_matched', 0)}",
         f"    Dot/slash variant matches: {match_stats.get('variant_matched', 0)}",
@@ -343,11 +327,14 @@ def _format_telegram_message(
         "Here's the state of your risk gate:",
         "index_price_charts.png",
         "",
+        "And here's how your equity has tracked the benchmarks:",
+        "equity_vs_benchmarks.png",
+        "",
         f"Of the {matched} instruments, {ranked_count} remain. These were the reasons for dropouts:",
     ]
 
     for key in sorted(drop_counts.keys()):
-        lines.append(f"{key}: {drop_counts.get(key, 0)}")
+        lines.append(f"{html.escape(str(key))}: {drop_counts.get(key, 0)}")
     lines.append("dropCountsBarChart.png")
 
     error_keys = [
@@ -446,6 +433,14 @@ def _build_telegram_blocks(
 ) -> list[dict]:
     blocks: list[dict] = []
     remaining = message_text
+    # An attachment that failed to render (payload None) is skipped below, which
+    # would otherwise leave its literal marker (e.g. "index_price_charts.png")
+    # visible as text in the sent message. Swap those markers for a placeholder
+    # up front so a rate-limited chart reads as missing instead of as a stray
+    # filename.
+    for marker, payload, _attach_type in attachments:
+        if marker and payload is None:
+            remaining = remaining.replace(marker, "(chart unavailable)")
     while remaining:
         next_marker = None
         next_pos = None
@@ -530,35 +525,6 @@ def _existing_path(path: Optional[str]) -> Optional[str]:
     return None
 
 
-def _build_sp600_ticker_set(
-    instruments: Sequence[dict],
-    index_membership: Dict[str, Any],
-) -> set[str]:
-    """Trading212 tickers whose S&P index membership is S&P 600.
-
-    Mirrors the label precedence used by the holdings pie in indicators/charts.py:
-    a symbol in S&P 500 or S&P 400 is never counted as S&P 600.
-    """
-    sp600: set[str] = set()
-    for inst in instruments:
-        ticker = inst.get("ticker")
-        if not ticker:
-            continue
-        base_symbol = constituents.normalize_symbol(
-            constituents.extract_trading212_base_symbol(ticker)
-        )
-        indexes = set(index_membership.get(base_symbol) or set())
-        short_name = inst.get("shortName")
-        if short_name:
-            indexes.update(
-                index_membership.get(constituents.normalize_symbol(str(short_name))) or set()
-            )
-        if "SP600" in indexes and "SP500" not in indexes and "SP400" not in indexes:
-            sp600.add(ticker)
-    logger.info("Identified %s S&P 600 tickers among %s matched instruments", len(sp600), len(instruments))
-    return sp600
-
-
 def _build_ticker_name_map(
     instruments: Sequence[dict],
     ranked: Sequence[object],
@@ -610,6 +576,7 @@ def _humanize_order_reason(reason: object, *, stage: object = None) -> str:
         "new_buy": "new buy",
         "initial_sell": "sell dropout",
         "ranked_position > top_n": "ranking > top_n",
+        portfolio.OUT_OF_UNIVERSE_REASON: "not in S&P 500 universe",
         "below_sma": "price < SMA100",
         "gap_exceeded": "gap >= 15% in 90d",
         "share_class_excluded": "share class excluded",
@@ -730,6 +697,113 @@ def _format_pending_positions_blocks(
     else:
         lines.extend(planned_rows)
     return _split_preformatted_blocks("\n".join(lines), max_chars=max_chars)
+
+
+def _render_report_and_notify(
+    *,
+    log_dir: str,
+    strategy_config: Any,
+    telegram_config: Any,
+    positions: Any,
+    cash: Any,
+    order_results: Sequence[Dict[str, Any]],
+    ticker_name_map: Dict[str, str],
+    universe_summary: Dict[str, Any],
+    analysis_summary: Dict[str, Any],
+    risk_on: bool,
+    sp500_price: Any,
+    sp500_sma: Any,
+    equity_comparison_path: Optional[str],
+    drop_counts_chart_path: Optional[str],
+) -> None:
+    """Render the charts/PDF report and push the Telegram notification.
+
+    Shared by the risk-off exit path and the risk-on continuation; the only
+    thing that differs between them is ``risk_on`` in the regime summary.
+    """
+    updated_positions = positions if isinstance(positions, list) else []
+    cash_for_chart = float(cash)
+    index_exposure_path = charts.plot_index_exposure_bar(
+        updated_positions,
+        output_dir=log_dir,
+        cash_value=cash_for_chart,
+    )
+
+    index_price_path = charts.plot_index_price_charts(
+        {
+            "S&P 500": strategy_config.sp500_ticker,
+            "S&P 400": strategy_config.sp400_ticker,
+            "S&P 600": strategy_config.sp600_ticker,
+        },
+        output_dir=log_dir,
+        period=f"{365 + strategy_config.sma_long}d",
+        interval=strategy_config.price_interval,
+        retries=strategy_config.retries,
+        retry_sleep_seconds=strategy_config.retry_sleep_seconds,
+    )
+
+    order_summary_blocks = _format_order_code_blocks(
+        order_results=order_results,
+        name_map=ticker_name_map,
+    )
+    momentum_charts = [
+        os.path.join(log_dir, "momentum_charts", "rankings", name)
+        for name in RANKING_CHART_FILENAMES
+    ]
+    regime_summary = {
+        "risk_on": risk_on,
+        "price": sp500_price,
+        "sma": sp500_sma,
+        "sma_window": strategy_config.sma_long,
+        "ticker": strategy_config.sp500_ticker,
+    }
+    report_path = generate_rebalance_report(
+        output_dir=log_dir,
+        report_date=date.today(),
+        universe_summary=universe_summary,
+        analysis_summary=analysis_summary,
+        order_results=order_results,
+        regime_summary=regime_summary,
+        momentum_chart_paths=momentum_charts,
+        pre_pie_path=os.path.join(log_dir, "momentum_charts", "holdings_charts", "pre_rebalance_pie_chart.png"),
+        index_exposure_path=index_exposure_path,
+        index_price_path=index_price_path,
+        equity_comparison_path=equity_comparison_path,
+        drop_counts_chart_path=drop_counts_chart_path,
+        page_images_dir=os.path.join(log_dir, "report_pages"),
+    )
+    message_text = _format_telegram_message(
+        universe_summary=universe_summary,
+        analysis_summary=analysis_summary,
+        regime_summary=regime_summary,
+    )
+    ranking_markers = [
+        (name, _existing_path(os.path.join(log_dir, "momentum_charts", "rankings", name)))
+        for name in RANKING_CHART_FILENAMES
+    ]
+    pending_blocks = _format_pending_positions_blocks(order_results, ticker_name_map)
+    message_blocks = _build_telegram_blocks(
+        message_text,
+        attachments=[
+            ("index_price_charts.png", _existing_path(index_price_path), "photo"),
+            ("equity_vs_benchmarks.png", _existing_path(equity_comparison_path), "photo"),
+            ("dropCountsBarChart.png", _existing_path(drop_counts_chart_path), "photo"),
+            ("momentum_scores.png", _existing_path(os.path.join(log_dir, "momentum_charts", "regression_metrics", "momentum_scores.png")), "photo"),
+            ("momentum_slopes.png", _existing_path(os.path.join(log_dir, "momentum_charts", "regression_metrics", "momentum_slopes.png")), "photo"),
+            ("momentum_r2.png", _existing_path(os.path.join(log_dir, "momentum_charts", "regression_metrics", "momentum_r2.png")), "photo"),
+            *[(marker, path, "photo") for marker, path in ranking_markers],
+            ("pre_rebalance_pie_chart.png", _existing_path(os.path.join(log_dir, "momentum_charts", "holdings_charts", "pre_rebalance_pie_chart.png")), "photo"),
+            ("order_summary_code", order_summary_blocks, "text"),
+            ("index_exposure_bar.png", _existing_path(index_exposure_path), "photo"),
+        ],
+    )
+    _send_telegram_report(
+        telegram_config,
+        report_path=report_path,
+        pages_dir=os.path.join(log_dir, "report_pages"),
+        message_blocks=message_blocks,
+        pre_pdf_blocks=[{"type": "text", "text": block} for block in pending_blocks],
+    )
 
 
 def main() -> None:
@@ -879,6 +953,7 @@ def main() -> None:
         positions,
         keep_tickers=top_tickers,
         drop_reasons=drop_reasons,
+        universe_tickers=[inst.get("ticker") for inst in matched if inst.get("ticker")],
     )
     if sell_orders:
         order_results.extend(
@@ -967,7 +1042,10 @@ def main() -> None:
     if isinstance(summary, dict):
         investments_value = summary.get("investments", {}).get("currentValue")
 
-    holdings_value = portfolio.calculate_holdings_value(positions, keep_tickers=top_tickers)
+    # Total equity must count every holding, including dropouts we are about to
+    # sell (below-SMA, gap-excluded, rank > top_n, legacy S&P 400/600 names).
+    # Restricting this to top_tickers understated equity and undersized every buy.
+    holdings_value = portfolio.calculate_holdings_value(positions)
     if investments_value is None:
         total_equity_usd = cash_usd + holdings_value
         logger.warning(
@@ -1011,7 +1089,6 @@ def main() -> None:
         logger.info("No pie instrument value deducted from total equity.")
 
     positions_map = portfolio.extract_position_map(positions, allowed_tickers=top_tickers)
-    sp600_tickers = _build_sp600_ticker_set(matched, index_membership)
     new_buy_orders, rebalance_buy_orders, rebalance_sell_orders, remaining_cash = portfolio.build_rebalance_orders(
         ranked,
         positions_by_ticker=positions_map,
@@ -1022,9 +1099,33 @@ def main() -> None:
         gap_lookback_days=strategy_config.gap_lookback_days,
         rebalance_threshold=strategy_config.rebalance_threshold,
         max_position_fraction=strategy_config.max_position_fraction,
-        sp600_tickers=sp600_tickers,
-        sp600_max_fraction=strategy_config.sp600_max_fraction,
     )
+
+    if not risk_on:
+        logger.info("S&P500 below SMA%s. Exiting after order plan notification.", strategy_config.sma_long)
+        # Risk-off closes positions only on the documented exit conditions
+        # (gap >= 15%, price < SMA100, rank outside top_n / out of universe).
+        # Those are already planned as `initial_sell` by build_sell_orders above,
+        # and include the legacy S&P 400/600 liquidation path. ATR-target trims of
+        # holdings still inside the top-N are NOT exit conditions, so the
+        # rebalance_sell orders are deliberately not planned on this path.
+        _render_report_and_notify(
+            log_dir=log_dir,
+            strategy_config=strategy_config,
+            telegram_config=telegram_config,
+            positions=positions,
+            cash=cash,
+            order_results=order_results,
+            ticker_name_map=ticker_name_map,
+            universe_summary=universe_summary,
+            analysis_summary=analysis_summary,
+            risk_on=False,
+            sp500_price=sp500_price,
+            sp500_sma=sp500_sma,
+            equity_comparison_path=equity_comparison_path,
+            drop_counts_chart_path=drop_counts_chart_path,
+        )
+        return
 
     if rebalance_sell_orders:
         order_results.extend(
@@ -1035,93 +1136,6 @@ def main() -> None:
         )
     else:
         logger.info("No rebalance sell orders required")
-
-    if not risk_on:
-        logger.info("S&P500 below SMA%s. Exiting after order plan notification.", strategy_config.sma_long)
-        updated_positions = positions if isinstance(positions, list) else []
-        cash_for_chart = float(cash)
-        index_exposure_path = charts.plot_index_exposure_bar(
-            updated_positions,
-            output_dir=log_dir,
-            cash_value=cash_for_chart,
-        )
-
-        index_price_path = charts.plot_index_price_charts(
-            {
-                "S&P 500": strategy_config.sp500_ticker,
-                "S&P 400": strategy_config.sp400_ticker,
-                "S&P 600": strategy_config.sp600_ticker,
-            },
-            output_dir=log_dir,
-            period=f"{365 + strategy_config.sma_long}d",
-            interval=strategy_config.price_interval,
-            retries=strategy_config.retries,
-            retry_sleep_seconds=strategy_config.retry_sleep_seconds,
-        )
-
-        order_summary_blocks = _format_order_code_blocks(
-            order_results=order_results,
-            name_map=ticker_name_map,
-        )
-        momentum_charts = [
-            os.path.join(log_dir, "momentum_charts", "rankings", name)
-            for name in RANKING_CHART_FILENAMES
-        ]
-        regime_summary = {
-            "risk_on": False,
-            "price": sp500_price,
-            "sma": sp500_sma,
-            "sma_window": strategy_config.sma_long,
-            "ticker": strategy_config.sp500_ticker,
-        }
-        report_path = generate_rebalance_report(
-            output_dir=log_dir,
-            report_date=date.today(),
-            universe_summary=universe_summary,
-            analysis_summary=analysis_summary,
-            order_results=order_results,
-            regime_summary=regime_summary,
-            momentum_chart_paths=momentum_charts,
-            pre_pie_path=os.path.join(log_dir, "momentum_charts", "holdings_charts", "pre_rebalance_pie_chart.png"),
-            index_exposure_path=index_exposure_path,
-            index_price_path=index_price_path,
-            equity_comparison_path=equity_comparison_path,
-            drop_counts_chart_path=drop_counts_chart_path,
-            page_images_dir=os.path.join(log_dir, "report_pages"),
-        )
-        message_text = _format_telegram_message(
-            universe_summary=universe_summary,
-            analysis_summary=analysis_summary,
-            regime_summary=regime_summary,
-        )
-        ranking_markers = [
-            (name, _existing_path(os.path.join(log_dir, "momentum_charts", "rankings", name)))
-            for name in RANKING_CHART_FILENAMES
-        ]
-        pending_blocks = _format_pending_positions_blocks(order_results, ticker_name_map)
-        message_blocks = _build_telegram_blocks(
-            message_text,
-            attachments=[
-                ("index_price_charts.png", _existing_path(index_price_path), "photo"),
-                ("equity_vs_benchmarks.png", _existing_path(equity_comparison_path), "photo"),
-                ("dropCountsBarChart.png", _existing_path(drop_counts_chart_path), "photo"),
-                ("momentum_scores.png", _existing_path(os.path.join(log_dir, "momentum_charts", "regression_metrics", "momentum_scores.png")), "photo"),
-                ("momentum_slopes.png", _existing_path(os.path.join(log_dir, "momentum_charts", "regression_metrics", "momentum_slopes.png")), "photo"),
-                ("momentum_r2.png", _existing_path(os.path.join(log_dir, "momentum_charts", "regression_metrics", "momentum_r2.png")), "photo"),
-                *[(marker, path, "photo") for marker, path in ranking_markers],
-                ("pre_rebalance_pie_chart.png", _existing_path(os.path.join(log_dir, "momentum_charts", "holdings_charts", "pre_rebalance_pie_chart.png")), "photo"),
-                ("order_summary_code", order_summary_blocks, "text"),
-                ("index_exposure_bar.png", _existing_path(index_exposure_path), "photo"),
-            ],
-        )
-        _send_telegram_report(
-            telegram_config,
-            report_path=report_path,
-            pages_dir=os.path.join(log_dir, "report_pages"),
-            message_blocks=message_blocks,
-            pre_pdf_blocks=[{"type": "text", "text": block} for block in pending_blocks],
-        )
-        return
 
     if rebalance_buy_orders:
         order_results.extend(
@@ -1143,88 +1157,21 @@ def main() -> None:
     else:
         logger.info("No new buy orders required")
 
-    updated_positions = positions if isinstance(positions, list) else []
-    cash_for_chart = float(cash)
-    index_exposure_path = charts.plot_index_exposure_bar(
-        updated_positions,
-        output_dir=log_dir,
-        cash_value=cash_for_chart,
-    )
-
-    index_price_path = charts.plot_index_price_charts(
-        {
-            "S&P 500": strategy_config.sp500_ticker,
-            "S&P 400": strategy_config.sp400_ticker,
-            "S&P 600": strategy_config.sp600_ticker,
-        },
-        output_dir=log_dir,
-        period=f"{365 + strategy_config.sma_long}d",
-        interval=strategy_config.price_interval,
-        retries=strategy_config.retries,
-        retry_sleep_seconds=strategy_config.retry_sleep_seconds,
-    )
-
-    order_summary_blocks = _format_order_code_blocks(
+    _render_report_and_notify(
+        log_dir=log_dir,
+        strategy_config=strategy_config,
+        telegram_config=telegram_config,
+        positions=positions,
+        cash=cash,
         order_results=order_results,
-        name_map=ticker_name_map,
-    )
-    momentum_charts = [
-        os.path.join(log_dir, "momentum_charts", "rankings", name)
-        for name in RANKING_CHART_FILENAMES
-    ]
-    regime_summary = {
-        "risk_on": risk_on,
-        "price": sp500_price,
-        "sma": sp500_sma,
-        "sma_window": strategy_config.sma_long,
-        "ticker": strategy_config.sp500_ticker,
-    }
-    report_path = generate_rebalance_report(
-        output_dir=log_dir,
-        report_date=date.today(),
+        ticker_name_map=ticker_name_map,
         universe_summary=universe_summary,
         analysis_summary=analysis_summary,
-        order_results=order_results,
-        regime_summary=regime_summary,
-        momentum_chart_paths=momentum_charts,
-        pre_pie_path=os.path.join(log_dir, "momentum_charts", "holdings_charts", "pre_rebalance_pie_chart.png"),
-        index_exposure_path=index_exposure_path,
-        index_price_path=index_price_path,
+        risk_on=risk_on,
+        sp500_price=sp500_price,
+        sp500_sma=sp500_sma,
         equity_comparison_path=equity_comparison_path,
         drop_counts_chart_path=drop_counts_chart_path,
-        page_images_dir=os.path.join(log_dir, "report_pages"),
-    )
-    message_text = _format_telegram_message(
-        universe_summary=universe_summary,
-        analysis_summary=analysis_summary,
-        regime_summary=regime_summary,
-    )
-    ranking_markers = [
-        (name, _existing_path(os.path.join(log_dir, "momentum_charts", "rankings", name)))
-        for name in RANKING_CHART_FILENAMES
-    ]
-    pending_blocks = _format_pending_positions_blocks(order_results, ticker_name_map)
-    message_blocks = _build_telegram_blocks(
-        message_text,
-        attachments=[
-            ("index_price_charts.png", _existing_path(index_price_path), "photo"),
-            ("equity_vs_benchmarks.png", _existing_path(equity_comparison_path), "photo"),
-            ("dropCountsBarChart.png", _existing_path(drop_counts_chart_path), "photo"),
-            ("momentum_scores.png", _existing_path(os.path.join(log_dir, "momentum_charts", "regression_metrics", "momentum_scores.png")), "photo"),
-            ("momentum_slopes.png", _existing_path(os.path.join(log_dir, "momentum_charts", "regression_metrics", "momentum_slopes.png")), "photo"),
-            ("momentum_r2.png", _existing_path(os.path.join(log_dir, "momentum_charts", "regression_metrics", "momentum_r2.png")), "photo"),
-            *[(marker, path, "photo") for marker, path in ranking_markers],
-            ("pre_rebalance_pie_chart.png", _existing_path(os.path.join(log_dir, "momentum_charts", "holdings_charts", "pre_rebalance_pie_chart.png")), "photo"),
-            ("order_summary_code", order_summary_blocks, "text"),
-            ("index_exposure_bar.png", _existing_path(index_exposure_path), "photo"),
-        ],
-    )
-    _send_telegram_report(
-        telegram_config,
-        report_path=report_path,
-        pages_dir=os.path.join(log_dir, "report_pages"),
-        message_blocks=message_blocks,
-        pre_pdf_blocks=[{"type": "text", "text": block} for block in pending_blocks],
     )
 
     logger.info("Run complete. Remaining cash estimate: %.2f USD", remaining_cash)

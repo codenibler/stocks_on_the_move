@@ -11,6 +11,8 @@ import pandas as pd
 import yfinance as yf
 from fake_useragent import UserAgent
 
+from config.env import env_bool, env_float
+
 logger = logging.getLogger(__name__)
 
 _USER_AGENT: Optional[UserAgent] = None
@@ -18,23 +20,6 @@ _YF_CACHE_APPLIED = False
 _EURUSD_RATE: Optional[float] = None
 _EURUSD_RATE_FETCHED = False
 _EURUSD_RATE_ATTEMPTED = False
-
-def _get_env_bool(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "y", "on"}
-
-def _get_env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        logger.warning("Invalid %s value %r; using default %.2f", name, raw, default)
-        return default
-
 
 def _get_random_user_agent() -> Optional[str]:
     global _USER_AGENT
@@ -155,12 +140,12 @@ def get_eur_usd_rate(
 
 
 def _yfinance_threads_enabled() -> bool:
-    return _get_env_bool("YFINANCE_THREADS", default=False)
+    return env_bool("YFINANCE_THREADS", default=False)
 
 
 def _batch_sleep_bounds() -> tuple[float, float]:
-    lower = _get_env_float("YFINANCE_BATCH_SLEEP_LOWER", 1.0)
-    upper = _get_env_float("YFINANCE_BATCH_SLEEP_UPPER", 5.0)
+    lower = env_float("YFINANCE_BATCH_SLEEP_LOWER", 1.0)
+    upper = env_float("YFINANCE_BATCH_SLEEP_UPPER", 5.0)
     if lower < 0:
         lower = 0.0
     if upper < lower:

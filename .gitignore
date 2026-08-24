@@ -5,14 +5,19 @@ __pycache__/
 *.egg-info/
 
 api_docs/
-agents.md
 
 venv/
 .env
 
 logs/
-tests/
-yf-cache/
+# The yfinance cache dir is YF_CACHE_DIR / _apply_yfinance_cache_dir: yf_cache
+# (underscore). The old "yf-cache/" pattern matched nothing.
+yf_cache/
 
 .DS_Store
+# macOS AppleDouble sidecars (._.DS_Store and friends)
+._*
 
+
+# Momentum crash backtest study (self-contained, regenerable)
+momentum_crash_test/

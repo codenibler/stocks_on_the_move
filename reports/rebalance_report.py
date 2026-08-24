@@ -148,6 +148,7 @@ def _format_order_row(order: dict) -> List[str]:
         str(order.get("side", "")),
         str(order.get("ticker", "")),
         qty_text,
+        str(order.get("reason") or ""),
         str(order.get("status") or ""),
         str(order.get("order_id") or ""),
         error,
@@ -361,7 +362,7 @@ def generate_rebalance_report(
             if not orders:
                 fig.text(0.06, 0.5, "No planned orders.", color=MUTED, fontsize=12)
             else:
-                columns = ["Stage", "Side", "Ticker", "Qty", "Status", "Order ID", "Error"]
+                columns = ["Stage", "Side", "Ticker", "Qty", "Reason", "Status", "Order ID", "Error"]
                 rows = [_format_order_row(order) for order in orders]
                 table = ax.table(
                     cellText=rows,
