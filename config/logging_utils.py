@@ -47,6 +47,10 @@ def setup_logging(log_root: str, run_log_root: str, log_level: str) -> str:
 
 def _suppress_noisy_logs() -> None:
     logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+    # matplotlib emits one "findfont: Font family ... not found" warning per text
+    # object drawn, which floods the run log with thousands of duplicate lines.
+    # charts._configure_chart_font already reports an unusable font once.
+    logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
     try:
         from pandas.errors import Pandas4Warning
     except ImportError:

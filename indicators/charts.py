@@ -24,7 +24,11 @@ logger = logging.getLogger(__name__)
 
 load_dotenv(override=True)
 _DARK_STYLE_SET = False
+_FONT_FALLBACK = "DejaVu Sans Mono"
 _CHART_DPI = 220
+
+
+_FONT_CACHE: Dict[str, bool] = {}
 
 
 def _configure_chart_font(
@@ -36,20 +40,32 @@ def _configure_chart_font(
         font_family = os.getenv("CHART_FONT", "Cascadia Code").strip()
     if font_path is None:
         font_path = os.getenv("CHART_FONT_PATH", "").strip()
-    if font_path and os.path.isfile(font_path):
-        try:
-            font_manager.fontManager.addfont(font_path)
-        except Exception as exc:
-            logger.warning("Failed to register chart font at %s: %s", font_path, exc)
-    if font_family:
+    if not font_family:
+        return
+
+    cached = _FONT_CACHE.get(font_family)
+    if cached is None:
+        if font_path and os.path.isfile(font_path):
+            try:
+                font_manager.fontManager.addfont(font_path)
+            except Exception as exc:
+                logger.warning("Failed to register chart font at %s: %s", font_path, exc)
         try:
             font_manager.findfont(font_family, fallback_to_default=False)
+            cached = True
         except ValueError:
+            cached = False
             logger.warning(
-                "Chart font '%s' not found; install it or set CHART_FONT_PATH to a .ttf.",
+                "Chart font '%s' not found; falling back to '%s'. "
+                "Install it or set CHART_FONT_PATH to a .ttf.",
                 font_family,
+                _FONT_FALLBACK,
             )
-        matplotlib.rcParams["font.family"] = font_family
+        _FONT_CACHE[font_family] = cached
+
+    # Only apply a family matplotlib can actually resolve; assigning a missing one
+    # makes it re-warn for every single text object it draws.
+    matplotlib.rcParams["font.family"] = font_family if cached else _FONT_FALLBACK
 
 
 def _apply_dark_style() -> None:
@@ -185,7 +201,7 @@ def plot_momentum_extremes_summary(
     count: int = 5,
 ) -> Optional[List[str]]:
     _apply_dark_style()
-    _configure_chart_font(font_family="Cascadia Code")
+    _configure_chart_font()
     if not ranked:
         logger.warning("No ranked stocks available for momentum extremes charting")
         return None
@@ -663,7 +679,7 @@ def plot_equity_comparison(
     currency: str,
     filename: str = "equity_vs_benchmarks.png",
 ) -> Optional[str]:
-    """Plot actual strategy equity against capital-matched index benchmarks."""
+    """Plot actual strategy equity against a capital-matched S&P 500 benchmark."""
     _apply_dark_style()
     _configure_chart_font()
     if not points:
@@ -673,13 +689,6 @@ def plot_equity_comparison(
     dates = [point.snapshot_date for point in points]
     strategy_values = [float(point.strategy_equity) for point in points]
     benchmark_values = [float(point.benchmark_equity) for point in points]
-    three_index_values = [point.three_index_benchmark_equity for point in points]
-    has_three_index_benchmark = all(value is not None for value in three_index_values)
-    blended_values = (
-        [float(value) for value in three_index_values if value is not None]
-        if has_three_index_benchmark
-        else []
-    )
     cash_flows = [float(point.external_cash_flow) for point in points]
 
     fig, ax = plt.subplots(figsize=(12, 6.8))
@@ -703,17 +712,6 @@ def plot_equity_comparison(
         label="S&P 500 equity (same cash flows)",
         zorder=3,
     )
-    if has_three_index_benchmark:
-        ax.plot(
-            dates,
-            blended_values,
-            color="#f59e0b",
-            linewidth=2.5,
-            marker="o",
-            markersize=4.5,
-            label="Equal thirds: S&P 500 / 400 / 600",
-            zorder=3,
-        )
 
     for point_index, (event_date, amount) in enumerate(zip(dates, cash_flows)):
         if abs(amount) < 0.005:
@@ -721,8 +719,6 @@ def plot_equity_comparison(
         color = "#a78bfa" if amount > 0 else "#f59e0b"
         label = "Deposit" if amount > 0 else "Withdrawal"
         event_values = [strategy_values[point_index], benchmark_values[point_index]]
-        if has_three_index_benchmark:
-            event_values.append(blended_values[point_index])
         ax.axvline(event_date, color=color, alpha=0.35, linewidth=1.2, linestyle="--")
         ax.annotate(
             f"{label} {amount:+,.0f}",
@@ -745,16 +741,6 @@ def plot_equity_comparison(
         f"S&P 500 {latest_benchmark:,.2f} | strategy difference "
         f"{difference:+,.2f} ({relative_difference:+.2f}%)"
     ]
-    if has_three_index_benchmark:
-        latest_blended = blended_values[-1]
-        blended_difference = latest_strategy - latest_blended
-        blended_relative_difference = (
-            blended_difference / latest_blended * 100.0 if latest_blended else 0.0
-        )
-        summary_lines.append(
-            f"Equal thirds {latest_blended:,.2f} | strategy difference "
-            f"{blended_difference:+,.2f} ({blended_relative_difference:+.2f}%)"
-        )
     summary = "\n".join(summary_lines)
     ax.text(
         0.015,
@@ -766,7 +752,7 @@ def plot_equity_comparison(
         fontsize=9,
         bbox={"boxstyle": "round,pad=0.5", "facecolor": "#151923", "edgecolor": "#2a2f3a", "alpha": 0.9},
     )
-    ax.set_title("Strategy Equity vs Index Benchmarks")
+    ax.set_title("Strategy Equity vs S&P 500")
     ax.set_ylabel(f"Equity ({currency_label})")
     ax.set_xlabel("Portfolio snapshot date")
     ax.grid(axis="both", linestyle="--", alpha=0.25, color="#2a2f3a")
@@ -776,7 +762,7 @@ def plot_equity_comparison(
     fig.text(
         0.5,
         0.015,
-        "Benchmarks start with the same equity and receive the same cash flows; the three-index benchmark splits each flow equally.",
+        "The benchmark starts with the same equity and receives the same external cash flows.",
         ha="center",
         va="bottom",
         fontsize=8.5,
@@ -789,7 +775,7 @@ def plot_equity_comparison(
     output_path = os.path.join(charts_dir, filename)
     _save_figure(fig, output_path)
     plt.close(fig)
-    logger.info("Saved strategy/index benchmark equity chart: %s", output_path)
+    logger.info("Saved strategy/S&P 500 benchmark equity chart: %s", output_path)
     return output_path
 
 
@@ -800,7 +786,7 @@ def plot_summary_counts(
     filename: str = "summary_counts.png",
 ) -> Optional[str]:
     _apply_dark_style()
-    _configure_chart_font(font_family="Cascadia Code")
+    _configure_chart_font()
     charts_dir = os.path.join(output_dir, "momentum_charts", "errors_and_dropouts")
     os.makedirs(charts_dir, exist_ok=True)
 

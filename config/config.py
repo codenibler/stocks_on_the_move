@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import date
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -9,6 +10,17 @@ from dotenv import load_dotenv
 from config.env import env_bool
 
 load_dotenv(override=True)
+
+
+def _parse_optional_date(value: Optional[str]) -> Optional[date]:
+    """Parse an ISO date, treating blank/invalid text as "no boundary"."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -42,6 +54,7 @@ class StrategyConfig:
     sp500_lookback: str
     sp400_ticker: str
     sp600_ticker: str
+    performance_start_date: date | None
     rebalance_threshold: float
     max_position_fraction: float
     no_data_abort_threshold: int
@@ -134,6 +147,9 @@ def get_strategy_config() -> StrategyConfig:
         sp500_lookback=os.getenv("SP500_LOOKBACK", "1y"),
         sp400_ticker=os.getenv("SP400_TICKER", "^SP400"),
         sp600_ticker=os.getenv("SP600_TICKER", "^SP600"),
+        performance_start_date=_parse_optional_date(
+            os.getenv("PERFORMANCE_START_DATE", "2026-08-24")
+        ),
         rebalance_threshold=float(os.getenv("REBALANCE_THRESHOLD", "0.01")),
         max_position_fraction=float(os.getenv("MAX_POSITION_FRACTION", "0.10")),
         no_data_abort_threshold=int(os.getenv("NO_DATA_ABORT_THRESHOLD", "250")),

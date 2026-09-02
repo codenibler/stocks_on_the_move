@@ -388,7 +388,7 @@ def generate_rebalance_report(
                 page_paths=page_paths,
             )
 
-        fig = _new_page("Strategy Performance vs Index Benchmarks")
+        fig = _new_page("Strategy Performance vs S&P 500")
         img = _load_image(equity_comparison_path)
         ax = fig.add_axes((0.07, 0.17, 0.86, 0.7))
         ax.set_facecolor(BACKGROUND)
@@ -399,7 +399,7 @@ def generate_rebalance_report(
             fig.text(
                 0.06,
                 0.5,
-                "Index benchmark comparison is not available. Check transaction-history access and market data.",
+                "S&P 500 benchmark comparison is not available. Check transaction-history access and market data.",
                 color=MUTED,
                 fontsize=11,
             )

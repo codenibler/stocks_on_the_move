@@ -35,13 +35,18 @@ class EquityComparisonPoint:
     sp500_close: float
     external_cash_flow: float
     cumulative_external_cash_flow: float
-    three_index_benchmark_equity: float | None = None
-    sp400_close: float | None = None
-    sp600_close: float | None = None
 
 
-def load_portfolio_snapshots(log_root: str) -> list[PortfolioSnapshot]:
-    """Load one strategy equity observation from each dated run directory."""
+def load_portfolio_snapshots(
+    log_root: str,
+    *,
+    start_date: date | None = None,
+) -> list[PortfolioSnapshot]:
+    """Load one strategy equity observation from each dated run directory.
+
+    ``start_date`` drops earlier runs so tracking can be rebased without
+    deleting historical logs.
+    """
     snapshots: list[PortfolioSnapshot] = []
     if not os.path.isdir(log_root):
         return snapshots
@@ -50,6 +55,8 @@ def load_portfolio_snapshots(log_root: str) -> list[PortfolioSnapshot]:
         try:
             snapshot_date = date.fromisoformat(directory_name)
         except ValueError:
+            continue
+        if start_date is not None and snapshot_date < start_date:
             continue
 
         csv_path = os.path.join(log_root, directory_name, "portfolio_state.csv")
@@ -175,15 +182,12 @@ def build_equity_comparison(
     snapshots: Sequence[PortfolioSnapshot],
     cash_flows: Sequence[ExternalCashFlow],
     sp500_prices: pd.Series,
-    *,
-    sp400_prices: pd.Series | None = None,
-    sp600_prices: pd.Series | None = None,
 ) -> list[EquityComparisonPoint]:
-    """Build capital-matched strategy and index benchmark observations.
+    """Build capital-matched strategy and S&P 500 benchmark observations.
 
-    When S&P 400 and S&P 600 prices are supplied, the second benchmark is a
-    buy-and-hold portfolio with one third in each index. Initial capital and
-    every later external cash flow are split equally among its three sleeves.
+    The benchmark buys S&P 500 units with the first snapshot's equity and with
+    every later external cash flow, so it is exposed to exactly the capital the
+    strategy was.
     """
     ordered_snapshots = sorted(snapshots, key=lambda item: item.snapshot_date)
     if not ordered_snapshots:
@@ -199,27 +203,6 @@ def build_equity_comparison(
         raise ValueError("No valid S&P 500 close is available for the first portfolio snapshot")
 
     benchmark_units = first_snapshot.equity / initial_price
-    blended_prices: dict[str, pd.Series] = {}
-    blended_price_dates: dict[str, list[date]] = {}
-    blended_units: dict[str, float] = {}
-    if sp400_prices is not None and sp600_prices is not None:
-        blended_prices = {
-            "S&P 500": prices,
-            "S&P 400": _normalize_price_series(sp400_prices),
-            "S&P 600": _normalize_price_series(sp600_prices),
-        }
-        if any(series.empty for series in blended_prices.values()):
-            raise ValueError("One or more index price histories are empty for the equal-third benchmark")
-        sleeve_capital = first_snapshot.equity / 3.0
-        for label, series in blended_prices.items():
-            dates = list(series.index)
-            blended_price_dates[label] = dates
-            price = _price_on_or_before(series, dates, first_snapshot.snapshot_date)
-            if price is None or price <= 0:
-                raise ValueError(
-                    f"No valid {label} close is available for the first portfolio snapshot"
-                )
-            blended_units[label] = sleeve_capital / price
 
     cumulative_flow = 0.0
     relevant_flows = sorted(
@@ -244,17 +227,6 @@ def build_equity_comparison(
                             f"No valid S&P 500 close is available for cash flow on {flow.event_date}"
                         )
                     benchmark_units += flow.amount / flow_price
-                    if blended_units:
-                        sleeve_flow = flow.amount / 3.0
-                        for label, units in blended_units.items():
-                            series = blended_prices[label]
-                            dates = blended_price_dates[label]
-                            sleeve_price = _price_on_or_after(series, dates, flow.event_date)
-                            if sleeve_price is None or sleeve_price <= 0:
-                                raise ValueError(
-                                    f"No valid {label} close is available for cash flow on {flow.event_date}"
-                                )
-                            blended_units[label] = units + (sleeve_flow / sleeve_price)
                     period_flow += flow.amount
                     cumulative_flow += flow.amount
                 flow_index += 1
@@ -264,25 +236,6 @@ def build_equity_comparison(
             logger.warning("Skipping snapshot without an S&P 500 close: %s", snapshot.snapshot_date)
             previous_snapshot_date = snapshot.snapshot_date
             continue
-        three_index_equity = None
-        sp400_close = None
-        sp600_close = None
-        if blended_units:
-            snapshot_prices: dict[str, float] = {}
-            for label, units in blended_units.items():
-                series = blended_prices[label]
-                dates = blended_price_dates[label]
-                price = _price_on_or_before(series, dates, snapshot.snapshot_date)
-                if price is None or price <= 0:
-                    raise ValueError(
-                        f"No valid {label} close is available for snapshot on {snapshot.snapshot_date}"
-                    )
-                snapshot_prices[label] = price
-            three_index_equity = sum(
-                blended_units[label] * price for label, price in snapshot_prices.items()
-            )
-            sp400_close = snapshot_prices["S&P 400"]
-            sp600_close = snapshot_prices["S&P 600"]
         points.append(
             EquityComparisonPoint(
                 snapshot_date=snapshot.snapshot_date,
@@ -291,9 +244,6 @@ def build_equity_comparison(
                 sp500_close=snapshot_price,
                 external_cash_flow=period_flow,
                 cumulative_external_cash_flow=cumulative_flow,
-                three_index_benchmark_equity=three_index_equity,
-                sp400_close=sp400_close,
-                sp600_close=sp600_close,
             )
         )
         previous_snapshot_date = snapshot.snapshot_date
@@ -352,10 +302,6 @@ def write_equity_comparison_csv(
                 "external_cash_flow_since_previous_snapshot",
                 "cumulative_external_cash_flow",
                 "strategy_minus_sp500",
-                "sp500_sp400_sp600_equal_thirds_equity",
-                "sp400_close",
-                "sp600_close",
-                "strategy_minus_equal_thirds_benchmark",
             ]
         )
         for point in points:
@@ -368,21 +314,9 @@ def write_equity_comparison_csv(
                     f"{point.external_cash_flow:.2f}",
                     f"{point.cumulative_external_cash_flow:.2f}",
                     f"{point.strategy_equity - point.benchmark_equity:.2f}",
-                    (
-                        f"{point.three_index_benchmark_equity:.2f}"
-                        if point.three_index_benchmark_equity is not None
-                        else ""
-                    ),
-                    f"{point.sp400_close:.6f}" if point.sp400_close is not None else "",
-                    f"{point.sp600_close:.6f}" if point.sp600_close is not None else "",
-                    (
-                        f"{point.strategy_equity - point.three_index_benchmark_equity:.2f}"
-                        if point.three_index_benchmark_equity is not None
-                        else ""
-                    ),
                 ]
             )
-    logger.info("Saved strategy/index benchmark equity history: %s", output_path)
+    logger.info("Saved strategy/S&P 500 benchmark equity history: %s", output_path)
     return output_path
 
 

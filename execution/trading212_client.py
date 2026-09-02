@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import logging
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -12,6 +13,22 @@ logger = logging.getLogger(__name__)
 
 class Trading212Error(RuntimeError):
     pass
+
+
+def _parse_iso_datetime(value: Any) -> Optional[datetime]:
+    """Parse a broker ISO-8601 timestamp into an aware UTC datetime."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 class Trading212Client:
@@ -49,11 +66,16 @@ class Trading212Client:
         return self._request("GET", "/api/v0/equity/pies")
 
     def get_cash_transactions(self, *, time_from: str | None = None) -> List[dict]:
-        """Fetch all paginated account cash transactions from an optional time."""
+        """Fetch all paginated account cash transactions from an optional time.
+
+        The broker rejects ``time`` unless ``cursorId`` accompanies it ("Both or
+        none of cursorId and time must be provided"), and there is no cursor to
+        send on the first page. The window is therefore applied client-side
+        after the pages have been collected.
+        """
         path = "/api/v0/equity/history/transactions"
         params: Optional[Dict[str, Any]] = {"limit": 50}
-        if time_from:
-            params["time"] = time_from
+        cutoff = _parse_iso_datetime(time_from)
 
         transactions: List[dict] = []
         visited_paths: set[str] = set()
@@ -71,6 +93,21 @@ class Trading212Client:
             transactions.extend(item for item in items if isinstance(item, dict))
             next_page_path = response.get("nextPagePath")
             path = str(next_page_path).strip() if next_page_path else ""
+
+        if cutoff is not None:
+            fetched = len(transactions)
+            transactions = [
+                item
+                for item in transactions
+                if (_parse_iso_datetime(item.get("dateTime")) or cutoff) >= cutoff
+            ]
+            logger.info(
+                "Retrieved %s account cash transactions (%s on or after %s)",
+                fetched,
+                len(transactions),
+                time_from,
+            )
+            return transactions
 
         logger.info("Retrieved %s account cash transactions", len(transactions))
         return transactions

@@ -51,11 +51,22 @@ def _build_performance_artifacts(
     account_currency: str,
     strategy_config: Any,
 ) -> tuple[str | None, str | None]:
-    """Create capital-matched index benchmark history without affecting trading."""
-    snapshots = performance.load_portfolio_snapshots(log_root)
+    """Create a capital-matched S&P 500 benchmark history without affecting trading."""
+    tracking_start = strategy_config.performance_start_date
+    snapshots = performance.load_portfolio_snapshots(log_root, start_date=tracking_start)
     if not snapshots:
-        logger.warning("Performance tracking skipped: no portfolio snapshots found in %s", log_root)
+        logger.warning(
+            "Performance tracking skipped: no portfolio snapshots found in %s%s",
+            log_root,
+            f" on or after {tracking_start}" if tracking_start else "",
+        )
         return None, None
+    if tracking_start:
+        logger.info(
+            "Performance tracking baselined at %s (%s snapshots)",
+            tracking_start,
+            len(snapshots),
+        )
 
     try:
         transactions = data_client.get_cash_transactions(
@@ -75,38 +86,24 @@ def _build_performance_artifacts(
     )
     first_date = min(snapshot.snapshot_date for snapshot in snapshots)
     last_date = max(snapshot.snapshot_date for snapshot in snapshots)
-    benchmark_tickers = {
-        "S&P 500": strategy_config.sp500_ticker,
-        "S&P 400": strategy_config.sp400_ticker,
-        "S&P 600": strategy_config.sp600_ticker,
-    }
-    benchmark_prices: dict[str, Any] = {}
-    for label, ticker in benchmark_tickers.items():
-        price_frame = market_data.fetch_history_range_with_retries(
-            ticker,
-            start=first_date - timedelta(days=7),
-            end=last_date,
-            interval=strategy_config.price_interval,
-            retries=strategy_config.retries,
-            retry_sleep_seconds=strategy_config.retry_sleep_seconds,
-        )
-        if price_frame is None or price_frame.empty:
-            logger.warning("Performance tracking skipped: %s price history is unavailable", label)
-            return None, None
-        price_series = market_data.select_price_series(price_frame)
-        if price_series is None or price_series.dropna().empty:
-            logger.warning("Performance tracking skipped: %s price history has no close series", label)
-            return None, None
-        benchmark_prices[label] = price_series
+    price_frame = market_data.fetch_history_range_with_retries(
+        strategy_config.sp500_ticker,
+        start=first_date - timedelta(days=7),
+        end=last_date + timedelta(days=1),
+        interval=strategy_config.price_interval,
+        retries=strategy_config.retries,
+        retry_sleep_seconds=strategy_config.retry_sleep_seconds,
+    )
+    if price_frame is None or price_frame.empty:
+        logger.warning("Performance tracking skipped: S&P 500 price history is unavailable")
+        return None, None
+    sp500_prices = market_data.select_price_series(price_frame)
+    if sp500_prices is None or sp500_prices.dropna().empty:
+        logger.warning("Performance tracking skipped: S&P 500 price history has no close series")
+        return None, None
 
     try:
-        points = performance.build_equity_comparison(
-            snapshots,
-            cash_flows,
-            benchmark_prices["S&P 500"],
-            sp400_prices=benchmark_prices["S&P 400"],
-            sp600_prices=benchmark_prices["S&P 600"],
-        )
+        points = performance.build_equity_comparison(snapshots, cash_flows, sp500_prices)
     except ValueError as exc:
         logger.warning("Performance tracking skipped: %s", exc)
         return None, None
@@ -327,7 +324,7 @@ def _format_telegram_message(
         "Here's the state of your risk gate:",
         "index_price_charts.png",
         "",
-        "And here's how your equity has tracked the benchmarks:",
+        "And here's how your equity has tracked the S&P 500:",
         "equity_vs_benchmarks.png",
         "",
         f"Of the {matched} instruments, {ranked_count} remain. These were the reasons for dropouts:",
@@ -531,11 +528,15 @@ def _build_ticker_name_map(
     positions: Sequence[dict],
 ) -> Dict[str, str]:
     name_map: Dict[str, str] = {}
+    # ``shortName`` from the instruments endpoint is the bare symbol (e.g.
+    # "ZBRA"), so the full ``name`` is preferred; positions come back without a
+    # ``shortName`` at all. Reading them in the same order keeps buys and sells
+    # labelled the same way ("Zebra Technologies", not "ZBRA").
     for inst in instruments:
         ticker = inst.get("ticker")
         if not ticker:
             continue
-        name = inst.get("shortName") or inst.get("name")
+        name = inst.get("name") or inst.get("shortName")
         if name:
             name_map.setdefault(ticker, str(name))
     for stock in ranked:
@@ -550,7 +551,7 @@ def _build_ticker_name_map(
         ticker = instrument.get("ticker")
         if not ticker:
             continue
-        name = instrument.get("shortName") or instrument.get("name")
+        name = instrument.get("name") or instrument.get("shortName")
         if name:
             name_map.setdefault(str(ticker), str(name))
     return name_map
@@ -670,35 +671,6 @@ def _format_order_code_blocks(
     return _split_preformatted_blocks(table, max_chars=max_chars)
 
 
-def _format_pending_positions_blocks(
-    order_results: Sequence[Dict[str, Any]],
-    name_map: Dict[str, str],
-    *,
-    max_chars: int = 3800,
-) -> list[str]:
-    lines = ["These are the planned orders (not submitted):"]
-    planned_rows: list[str] = []
-    for order in order_results:
-        ticker = order.get("ticker")
-        qty_raw = order.get("quantity")
-        if not ticker or qty_raw is None:
-            continue
-        try:
-            qty = float(qty_raw)
-        except (TypeError, ValueError):
-            continue
-        side_icon = "🟢" if qty > 0 else "🔴"
-        stage = str(order.get("stage") or "")
-        reason = _humanize_order_reason(order.get("reason"), stage=stage)
-        name = name_map.get(str(ticker), "")
-        planned_rows.append(f"{side_icon} {ticker}, {name}, {_format_qty(qty)}, reason={reason}")
-    if not planned_rows:
-        lines.append("None.")
-    else:
-        lines.extend(planned_rows)
-    return _split_preformatted_blocks("\n".join(lines), max_chars=max_chars)
-
-
 def _render_report_and_notify(
     *,
     log_dir: str,
@@ -781,7 +753,6 @@ def _render_report_and_notify(
         (name, _existing_path(os.path.join(log_dir, "momentum_charts", "rankings", name)))
         for name in RANKING_CHART_FILENAMES
     ]
-    pending_blocks = _format_pending_positions_blocks(order_results, ticker_name_map)
     message_blocks = _build_telegram_blocks(
         message_text,
         attachments=[
@@ -802,7 +773,6 @@ def _render_report_and_notify(
         report_path=report_path,
         pages_dir=os.path.join(log_dir, "report_pages"),
         message_blocks=message_blocks,
-        pre_pdf_blocks=[{"type": "text", "text": block} for block in pending_blocks],
     )
 
 

@@ -20,4 +20,4 @@ yf_cache/
 
 
 # Momentum crash backtest study (self-contained, regenerable)
-momentum_crash_test/
+experiments/

@@ -41,6 +41,8 @@ SP500_TICKER=^GSPC          # S&P500 ticker on yfinance.
 SP500_LOOKBACK=1y           # S&P500 lookback for yfinance data fetch.
 SP400_TICKER=^SP400         # S&P400 ticker on yfinance (report charts/benchmark only, not traded).
 SP600_TICKER=^SP600         # S&P600 ticker on yfinance (report charts/benchmark only, not traded).
+PERFORMANCE_START_DATE=2026-08-24  # Equity-vs-S&P500 tracking baseline; earlier run
+                            # snapshots are ignored. Blank tracks all history.
 
 # ============ Charting ============
 CHART_FONT='Cascadia Code'       # Chart font family.
