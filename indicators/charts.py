@@ -37,7 +37,7 @@ def _configure_chart_font(
     font_path: Optional[str] = None,
 ) -> None:
     if font_family is None:
-        font_family = os.getenv("CHART_FONT", "Cascadia Code").strip()
+        font_family = os.getenv("CHART_FONT", "JetBrainsMono NF").strip()
     if font_path is None:
         font_path = os.getenv("CHART_FONT_PATH", "").strip()
     if not font_family:

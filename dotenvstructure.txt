@@ -45,8 +45,10 @@ PERFORMANCE_START_DATE=2026-08-24  # Equity-vs-S&P500 tracking baseline; earlier
                             # snapshots are ignored. Blank tracks all history.
 
 # ============ Charting ============
-CHART_FONT='Cascadia Code'       # Chart font family.
-CHART_FONT_PATH=                 # Optional .ttf path if font isn't installed.
+CHART_FONT='JetBrainsMono NF'    # Chart font family. Must match the installed family
+                                 # name (check with: fc-list | grep -i jetbrains).
+CHART_FONT_PATH=/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf  # Optional .ttf
+                                 # path if the font isn't installed system-wide.
 
 # ============ Runtime Logging ============
 LOG_ROOT=logs               # Logs root.
